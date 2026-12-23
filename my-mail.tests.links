@@ -1,0 +1,21 @@
+# my-mail.tests.links -- a test tied to a definition it reaches only by running the tool,
+# which my-rollout's commit gate cannot see in its text (py/my-rollout README, "The commit gate").
+# <definition> TAB <test title> TAB <the case>
+launcher	launcher	the launcher's own lines: installed as bin/ + lib/, it runs
+launcher	cli	the launcher's own lines: every run of the tool starts there
+entry	launcher	the launcher calls entry: an installed copy runs
+entry	cli	entry turns every failure into one ERROR line
+main	cli	the dispatch: a dashed verb, a synonym, --version, an unknown verb
+main	verb-help	the dispatch: every verb's -h
+main	tests-titles	the dispatch: --run-tests --list and --titles
+run_tests_list	tests-titles	runs only as my-mail --run-tests --list
+run_tests_titles	tests-titles	runs only as my-mail --run-tests --titles
+run_selected	tests-titles	runs only as my-mail --run-tests
+main	cpu-budget	the dispatch: --cpu-budget before the verb
+enter_cpu_budget	cpu-budget	runs only as my-mail --cpu-budget <VERB>
+job_args	install-host-cpu-budget	cmd_install_host runs in a child python (install_host_go)
+refresh_passwd	password-reset	password set archive --change, run as a child: dovecot's passwd takes the reset
+refresh_copies	password-reset	password set's last step, run as a child: dovecot's passwd among this host's copies
+cmd_mailbox_stamp	mailbox-stamp	the combined preview and stamp preserve mail flags and received dates
+cmd_mailbox_stamp	mailbox-stamp-scope	stamp one store at a time without advancing the scheduled watermark
+cmd_mailbox_stamp	mailbox-stamp-last	the scheduled job stamps newly arrived Sent and Drafts

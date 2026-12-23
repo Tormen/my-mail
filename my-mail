@@ -1,0 +1,18 @@
+#!/usr/bin/env -S python3 -I -S
+# my-mail -- the LAUNCHER. Every line of the tool is in the module my_mail.py:
+# CPython caches bytecode for IMPORTED modules only, so the file that is
+# started is kept to these few lines.
+#
+# The module is found beside this file (a checkout) or in ../lib/my-mail
+# (deployed: global/bin/my-mail + global/lib/my-mail/my_mail.py; on the relay
+# /usr/local/bin + /usr/local/lib), after every symlink is followed. -I keeps
+# PYTHONPATH and the user's site out, -S skips site: the stdlib is all it uses.
+import os
+import sys
+
+_self = os.path.realpath(__file__)
+_dir = os.path.dirname(_self)
+sys.path[:0] = [_dir, os.path.join(os.path.dirname(_dir), "lib", "my-mail")]
+import my_mail  # noqa: E402
+
+my_mail.entry(_self)
