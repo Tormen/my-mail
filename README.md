@@ -89,15 +89,12 @@ server with a public address), `laptop` and `desktop` only send warnings.
     by `ACCEPT_USER`, this build as `INSTALL_BIN` (its module in
     `../lib/my-mail/`, compiled) and as slot mail's handler (`slot add mail
     --handler <INSTALL_BIN>`; REMOTE_ACCESS empty: `[ERR]`),
-    `ETC_CONFIG` (`/etc/my-mail.conf`, the config in effect) and the link to
-    it that `INSTALL_BIN` reads first (Config), then `dns`. The login the
+    `/etc/my-mail.conf` (the config in effect), then `dns`. The login the
     transport arrives as, its keys and their trust are the transport's.
     After it, root's `flush` (every 5 min) keeps `INSTALL_BIN` and
     `/etc/my-mail.conf` at its own build and config, and records its copy
-    for the record's copy line: a release, or a changed config, reaches slot
-    mail's handler within 5 min, with no `--install-server go`. The build is
-    replaced first, the config right after, so the handler never reads a
-    config newer than itself.
+    for the record's copy line: a release reaches slot mail's handler
+    within 5 min, with no `--install-server go`.
   - `--install-mailhost` -- the mailbox host (see POSTFIX below), the
     job that runs `--test-mail` every `TEST_INTERVAL`, the newsyslog rules
     that rotate the mail logs and dovecot's own (its master reopens them on
@@ -1350,9 +1347,8 @@ account, for another program (sh/my-mobileconfig):
 
 INI, one section per role (`[warn]`, `[relay]`, `[send]`, `[watch]`, `[mailhost]`, `[triage]`,
 `[find]`, `[locate]`, `[move]`, `[sieve]`, `[sieve:<SERVER>]`, `[macros]`, `[dovecot]`, `[accounts]`, `[account:<name>]`); `my-mail --create-config` prints it with a comment per
-key. Found as `$MY_MAIL_CONFIG`, `--config FILE`, on the relay
-`INSTALL_BIN`'s own (`../lib/my-mail/config-of-this-copy.conf`, a link to
-`ETC_CONFIG`), else `$CONFIG_SEARCH_DIR/my-mail.conf` (or the bare `my-mail`) -- the global file
+key. Found as `$MY_MAIL_CONFIG`, `--config FILE`, else
+`$CONFIG_SEARCH_DIR/my-mail.conf` (or the bare `my-mail`) -- the global file
 first, then the machine's, a key in the local one wins -- else
 `~/.my-mail.conf`, `/etc/my-mail.conf`, `/usr/local/etc/my-mail.conf`.
 The first one there wins; one there but unreadable -- its mode, a folder on the

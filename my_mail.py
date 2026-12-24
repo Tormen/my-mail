@@ -266,11 +266,9 @@ JOB_PROGRAM =
 # launcher, its modules in ../lib/my-mail/, world-readable; the jobs run with
 # JOB_PATH (launchd's own PATH would find Apple's python3)
 INSTALL_BIN = /usr/local/bin/my-mail
-# the config in effect, written for the same programs with their build, so a
-# release never leaves them an old build beside a new config: on the mailbox
-# host LOCAL_USER's, 0600 (postfix's deliver, run as that user, is given it by
-# --config), on the relay readable by ACCEPT_USER (INSTALL_BIN reads it there
-# before any other place of the search, -h)
+# the config in effect, written for the same programs: the system place of
+# the search (-h), so they find it; on the mailbox host LOCAL_USER's, 0600
+# (postfix's deliver runs as that user), on the relay readable by ACCEPT_USER
 ETC_CONFIG = /etc/my-mail.conf
 LAUNCHD_PREFIX = org.example.my-mail
 LAUNCHD_DAEMON_DIR = /Library/LaunchDaemons
@@ -736,12 +734,9 @@ def read_site(path: Path | None = None) -> Site:
                 config_offer_note=names.get("CONFIG_OFFER_NOTE", ""))
 
 
-COPY_CONFIG: Final = "config-of-this-copy.conf"  # beside a copy's modules: a link to the config written for it
-
-
 def config_search_paths(site: Site) -> list[str]:
-    """Where the config is looked for after $MY_MAIL_CONFIG, --config and
-    COPY_CONFIG, in order: the site's search directory (both names; its GLOBAL and LOCAL
+    """Where the config is looked for after $MY_MAIL_CONFIG and --config, in
+    order: the site's search directory (both names; its GLOBAL and LOCAL
     layers, links_default_layers), then ~, /etc, /usr/local/etc."""
     d = site.config_search_dir
     home = os.path.expanduser("~")
@@ -884,14 +879,11 @@ def read_config_file(f: str) -> str | None:
 def load_config(override: str | None, site: Site | None = None) -> Config:
     """The config in effect: the defaults, then the file(s) found -- SITE
     (tests: their own) or the site file's. The first one THERE wins the
-    search; one there but unreadable stops the run (read_config_file). A copy
-    with a COPY_CONFIG (the relay's INSTALL_BIN) reads that one: the site's
-    files change with a release minutes before the copy does."""
+    search; one there but unreadable stops the run (read_config_file)."""
     site = site or read_site()
     p = new_parser()
     p.read_string(DEFAULT_CONFIG)
     env = os.environ.get("MY_MAIL_CONFIG", "")
-    own_file = str(Path(__file__).resolve().parent / COPY_CONFIG)
     found: list[tuple[str, str]] = []
     if env:
         text = read_config_file(env)
@@ -903,8 +895,6 @@ def load_config(override: str | None, site: Site | None = None) -> Config:
         if text is None:
             raise Err("003", f"no such config file: {override}")
         found = [(override, text)]
-    elif (text := read_config_file(own_file)) is not None:
-        found = [(own_file, text)]
     else:
         layers = links_default_layers(site.config_search_dir) if site.config_search_dir else []
         found = [(f, t) for f in layers if (t := read_config_file(f)) is not None]
@@ -1910,7 +1900,7 @@ def follow_copy(c: Config, out: Out) -> None:
     own build and config, and records which copy it is (JOBS_COPY) for the
     record's copy line. A failure is said under -V alone: the copy line
     carries it, and the mailbox host's handler row alerts."""
-    refresh_copy(c, out, "slot mail's handler", lambda: relay_config_current(c), lambda: put_relay_config(c), out.det)
+    refresh_copy(c, out, "slot mail's handler", lambda: relay_config_current(c), lambda: put_etc_config(c), out.det)
     try:
         put_state(c, JOBS_COPY, f"{self_bin()} {SCRIPT_VERSION} {build_id()}\n")
     except OSError as e:
@@ -10804,7 +10794,7 @@ def put_mailhost_config(c: Config) -> bool:
 
 def refresh_copy(c: Config, out: Out, reader: str, current: Callable[[], bool], put: Callable[[], bool],
                  fail: Callable[[str], None]) -> None:
-    """READER runs INSTALL_BIN and reads ETC_CONFIG, never the site's own files --
+    """READER cannot read /LINKS, so it runs INSTALL_BIN and reads ETC_CONFIG --
     each brought to this build and to the config in effect when it differs
     (CURRENT, PUT), said in one line; where it cannot be written, left; a write
     that fails is told to FAIL. The build first, and the config only for this
@@ -12676,37 +12666,18 @@ def cmd_install_server(c: Config, out: Out, args: list[str]) -> int:
 
 
 def relay_config_item(c: Config, ins: Install) -> None:
-    """On the relay: ETC_CONFIG is the config in effect, readable by all, and
-    INSTALL_BIN's own (COPY_CONFIG). Its CONTENT is compared: a readable
+    """On the relay: ETC_CONFIG is the config in effect, readable by all --
+    for a run that cannot reach /LINKS. Its CONTENT is compared: a readable
     file from an older config would hand accept a stale SERVER_STATE_DIR."""
     ec = Path(c.get("warn", "ETC_CONFIG"))
     ins.item(f"config {ec} (the config in effect, readable by {c.get('relay', 'ACCEPT_USER')})",
-             lambda: relay_config_current(c), lambda: put_relay_config(c),
-             f"write the config in effect to {ec}; ln -s {ec} {relay_config_link(c)}")
-
-
-def relay_config_link(c: Config) -> Path:
-    """INSTALL_BIN's COPY_CONFIG: the transport starts it with no --config."""
-    return lib_of(Path(c.get("warn", "INSTALL_BIN"))) / COPY_CONFIG
+             lambda: relay_config_current(c), lambda: put_etc_config(c), f"write the config in effect to {ec}")
 
 
 def relay_config_current(c: Config) -> bool:
-    """The relay's ETC_CONFIG: the config in effect, readable by all, INSTALL_BIN's link to it there."""
-    ec, link = Path(c.get("warn", "ETC_CONFIG")), relay_config_link(c)
-    return (ec.is_file() and ec.read_text() == effective_config(c) and bool(ec.stat().st_mode & 0o004)
-            and link.is_symlink() and os.readlink(link) == str(ec))
-
-
-def put_relay_config(c: Config) -> bool:
-    """ETC_CONFIG written, then INSTALL_BIN's link to it (temp link + rename)."""
-    put_etc_config(c)
-    link = relay_config_link(c)
-    link.parent.mkdir(parents=True, exist_ok=True)
-    tmp = link.with_name(link.name + ".new")
-    tmp.unlink(missing_ok=True)
-    tmp.symlink_to(c.get("warn", "ETC_CONFIG"))
-    os.replace(tmp, link)
-    return True
+    """The relay's ETC_CONFIG: the config in effect, readable by all."""
+    ec = Path(c.get("warn", "ETC_CONFIG"))
+    return ec.is_file() and ec.read_text() == effective_config(c) and bool(ec.stat().st_mode & 0o004)
 
 
 def server_slot_item(c: Config, ins: Install) -> None:
@@ -17687,42 +17658,6 @@ def t_relay_copy(w: World, check: Checks) -> None:
     p = handler_piece(f"at {rec_time(int(time.time()))}\nhub 1h0m ok [{rec_time(int(time.time()))}]\n")
     check(f"relay copy: a record from a relay build without the copy line -- WARN, not ok [{p.text}]",
           p.level == "WARN" and "names no copies" in p.text)
-
-
-def t_relay_copy_config(w: World, check: Checks) -> None:
-    """vps, 2026-12-24 12:13:55: a release and the config written for it ({{data}}) arrived in one push at 12:11:53;
-    slot mail's handler, brought to that release by root's flush at 12:15, read the site's new config as the old
-    build until then -- ERROR 013, cannot create {/srv/data}/... The handler reads the config written with its build."""
-    t = w.t
-    (t / "srv").mkdir()  # this host IS the relay
-    farm, ib = t / "farm", t / "ib" / "bin" / SCRIPT_NAME
-    farm.mkdir()
-    (t / "site.conf").write_text(f'DATA_BASE_DIR="{t}/data"\nCONFIG_SEARCH_DIR="{farm}"\n')
-    env = {k: v for k, v in os.environ.items() if k != "MY_MAIL_CONFIG"}
-
-    def handler(stdin: bytes) -> subprocess.CompletedProcess[bytes]:  # as the transport starts it, on this site
-        return subprocess.run([sys.executable, "-I", "-S", "-c",
-                               f"import sys\nsys.path.insert(0, {str(lib_of(ib))!r})\nimport my_mail as m\n"
-                               f"m._site_conf = m.Path({str(t / 'site.conf')!r})\nm.entry({str(ib)!r})\n", "accept", "hub"],
-                              input=stdin, capture_output=True, check=False, timeout=180, env=env)
-    (farm / f"{SCRIPT_NAME}.conf").write_text(w.conf.read_text())
-    w.run("-Q", "flush")
-    link = lib_of(ib) / COPY_CONFIG
-    check("relay copy config: flush writes the handler's config and its link to it",
-          link.is_symlink() and os.readlink(link) == f"{t}/etc/my-mail.conf" and link.is_file())
-    # the push: the site's config in a form this handler's build does not know
-    (farm / f"{SCRIPT_NAME}.conf").write_text(w.conf.read_text() + "\n[relay]\nSERVER_STATE_DIR = {{newform}}/srv\n")
-    r = handler(b"Subject: s\n\nb\n")
-    check(f"relay copy config: a site config newer than the handler's build -- accept still takes the mail "
-          f"[rc {r.returncode}] {r.stderr.decode()!r}", r.returncode == 0 and not r.stderr)
-    link.unlink()
-    w.run("-Q", "flush")
-    check("relay copy config: a handler with no link (one an older release installed) gets it at the next flush",
-          link.is_file())
-    (t / "etc" / "my-mail.conf").unlink()
-    r = handler(b"Subject: s\n\nb\n")
-    check(f"relay copy config: its config gone -- ERROR 321, never the site's [rc {r.returncode}] {r.stderr.decode()!r}",
-          r.returncode != 0 and b"ERROR 321" in r.stderr and str(link).encode() in r.stderr)
 
 
 def t_install_host_heartbeat(w: World, check: Checks) -> None:
@@ -28058,7 +27993,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
-                "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "relay_copy_config", "install_host_copy",
+                "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",
                 "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
                 "rules_tested", "mailbox_kinds", "mailbox_id", "mailbox_merge", "mailbox_merge_refused",
                 "mailbox_merge_mbox", "mailbox_merge_interrupt", "mailbox_convert", "mailbox_duplicates",
@@ -28537,8 +28472,7 @@ Admin:
 Exit: 0 done, 1 an error (ERROR <code>), 2 a near-miss guided or misuse,
 130 Ctrl-C -- a verb with its own exit line above says what its 1 and 2 mean.
 
-Config (INI, one section per role): $MY_MAIL_CONFIG, --config FILE, on the
-relay INSTALL_BIN's own (../lib/{SCRIPT_NAME}/{COPY_CONFIG}), else
+Config (INI, one section per role): $MY_MAIL_CONFIG, --config FILE, else
 $CONFIG_SEARCH_DIR/{SCRIPT_NAME}.conf (or the bare {SCRIPT_NAME}) -- the GLOBAL one
 first, then this machine's, local wins per key -- else ~/.{SCRIPT_NAME}.conf,
 /etc/{SCRIPT_NAME}.conf, /usr/local/etc/{SCRIPT_NAME}.conf. One there but
