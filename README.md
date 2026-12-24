@@ -187,12 +187,12 @@ What arrives goes to `deliver` through my-mail's own pipe service `mymail` in
 `master.cf` (`mailbox_transport = mymail`; `mailbox_command` emptied), as
 `LOCAL_USER` with the group `[mailhost] DELIVER_GROUP` (`mail`): postfix
 gives a command one group only, and deliver's state lies under the site's
-`{data}` and `{log}` (`root:<the site's group> 0770`) -- with `LOCAL_USER`'s own group it
+`{{data}}` and `{{log}}` (`root:<the site's group> 0770`) -- with `LOCAL_USER`'s own group it
 could not enter them, and every mail deferred. These keys and the service are
 my-mail's: setting one in `[postfix]` is an error, refused before anything
 changes. `deliver` runs from `INSTALL_BIN` (`/usr/local/bin/my-mail` +
 `/usr/local/lib/my-mail/`) with `--config ETC_CONFIG` (`/etc/my-mail.conf`, the
-config in effect, `{data}` and `{log}` filled in; the copy world-readable,
+config in effect, `{{data}}` and `{{log}}` filled in; the copy world-readable,
 the config `LOCAL_USER`'s and 0600), which `--install-mailhost` writes and every
 local `--test-mail` brings to the running build and config first. A test mail
 is not archived, but `deliver` checks it could write what makes a real mail
@@ -234,7 +234,7 @@ instead of bouncing it.
   getmail's job and dovecot are no my-mail run and stay outside it.
   launchd hands a job no terminal: each my-mail job's stderr, that WARNING
   included, is appended to `[watch] JOBS_ERR` (default
-  `{log}/{user}/my-mail/jobs.err`, `{user}` the job's: root's, and
+  `{{log}}/{{user}}/my-mail/jobs.err`, `{{user}}` the job's: root's, and
   LOCAL_USER's for triage), whose directory the install makes; the `jobs`
   row WARNs on its new WARNING, ERROR and Traceback lines. Empty, the jobs
   are written without a stderr file.
@@ -371,7 +371,7 @@ Your mail is filed by Sieve on two servers: hub's dovecot (mail that
 `my-mail deliver` hands to dovecot-lda) and mailbox.org (mail before hub
 fetches it -- the fwd@site.example forward lives there).
 Each server's script has a RECORD, `<SERVER>.sieve` in `[sieve] RECORDS`
-(`{data}/<you>/my-mail/sieve-records` by default), committed in its git work
+(`{{data}}/<you>/my-mail/sieve-records` by default), committed in its git work
 tree: every version a server ran is in git.
 
     my-mail sieve                 every server: its record, the active script,
@@ -480,7 +480,7 @@ Config:
 
     [sieve]
     DEFAULT_SERVER = hub
-    RECORDS        = {data}/{user}/my-mail/sieve-records
+    RECORDS        = {{data}}/{{user}}/my-mail/sieve-records
     COMMIT_WAIT    = 30s
     HELPER_INPUT   =                   # empty: my-mail commits RECORDS itself
     SIEVEC         = /opt/homebrew/bin/sievec
@@ -565,19 +565,26 @@ leaving the relay its line -- host, worst verdict, interval, time -- with
 into `SERVER_STATE_DIR`). Each fault is mailed by one host only, the one in
 "Alerted by"; the others show it.
 
+On the mailbox host `watch` also cleans up after getmail: a run killed while it
+writes its list of fetched mails leaves `oldmail-*.tmp.<pid>` beside
+`GETMAIL_RCS`, and a later run given the same pid cannot create its own
+(`operation error during quit ... File exists`). Each such file whose pid runs no more
+goes to `LOCAL_USER`'s Trash (`[watch] TRASH`), named on stderr; a move that
+fails is a WARNING, which the `jobs` row shows.
+
 | Piece | Alerted by | FAIL / WARN when |
 |---|---|---|
 | `relay` | the mailbox host | the relay transport's last tick of `REMOTE` is FAIL with no newer answer of the relay, or STALE (WARN: a message failed) |
 | `queue` | every host, while the relay answers | warnings waiting longer than `QUEUE_WARN` (WARN) |
 | `flood guard` | nobody (shown) | repeats held back (WARN) |
-| `jobs` | every host | a my-mail job, a `JOBS_EXTRA` job (the mailbox host names getmail's there) or the postfix master not loaded; a job whose run counter has not moved within max(2 x its interval, 2 x `WATCH_INTERVAL`); a `:exit` job's non-zero exit code; WARN: a WARNING, ERROR or Traceback line a my-mail job wrote to `JOBS_ERR` since the last watch |
+| `jobs` | every host | a my-mail job, a `JOBS_EXTRA` job or the postfix master not loaded; a job whose run counter has not moved within max(2 x its interval, 2 x `WATCH_INTERVAL`); the non-zero exit code of getmail's job, the archive's or a `:exit` one (getmail's 127 is shown only: a run failed for an account or a message, which `fetch` and `fetch log` judge); WARN: a WARNING, ERROR or Traceback line a my-mail job wrote to `JOBS_ERR` since the last watch |
 | `accounts` | every host with the secrets repository and `[account:*]` | a program account with no password in the record (FAIL); a copy on this host that differs from what the record makes of it, missing, not its user's or not 0600 (WARN) -- root only, as you watch's verdict (ACCOUNTS) |
 | `heartbeats` | the mailbox host | a host's heartbeat older than `HEARTBEAT_MAX_AGE` |
 | `watchers` | the mailbox host; the relay for the mailbox host's | a `WATCHED_HOSTS` host with no watch line, or one older than 3 x the interval it states (its line rides the next tick); this host's own missing line on its first watch run is none yet, no fault (a run reports after it judges); another host's own FAIL is shown, never this row's level |
 | `handler` | the mailbox host | the relay's copy line: slot mail's handler at another build than root's jobs' copy, or root's jobs running the handler itself (FAIL, both versions); no copy recorded, or a record with no copy line (WARN) |
 | `relay-postfix` | the relay | mail deferred longer than `DEFER_WARN` (`postqueue -j`; `accept` exits 0 once postfix has it); mail bounced since the last watch (`JOURNALCTL -u postfix`) |
-| `fetch` | the mailbox host | getmail's last run older than `FETCH_MAX_AGE`; an account without its `retrieved` line in getmail's last 2 runs (the last may still be going; judged once getmail.out holds 2 runs); WARN: an rc file that differs from what `--install-mailhost` writes from `[account:*]` (as a user who cannot read them, watch's verdict) |
-| `fetch log` | the mailbox host | since the last watch: a getmail `Delivery error` naming no message, a refetch loop (a message failing again, or delivered twice; one deferred and delivered on getmail's next run is ok); WARN: an account retrieving more than `FETCH_MAX_BATCH` in one run, the MDA's error lines in `MDA_LOG` (procmail's own; dovecot-lda's `: Error:`, `: Fatal:`, `: Panic:` -- none from a delivery whose session logged its mail stored), new `DELIVER_LOG` lines but the `deferred:` ones (mail that stays put off is the `postfix` row's) |
+| `fetch` | the mailbox host | getmail's last run older than `FETCH_MAX_AGE`; an account not fetched in getmail's last 2 runs (the last may still be going; judged once getmail.out holds 2 runs): no `retrieved` line, or `0 retrieved, 0 skipped` while `GETMAIL_ERR`, written within `FETCH_MAX_AGE` of the last run, names it; WARN: an rc file that differs from what `--install-mailhost` writes from `[account:*]` (as a user who cannot read them, watch's verdict) |
+| `fetch log` | the mailbox host | since the last watch: a getmail `Delivery error` naming no message, a refetch loop (a message failing again, or delivered twice; one deferred and delivered on getmail's next run is ok); WARN: an account retrieving more than `FETCH_MAX_BATCH` in one run, a `Retrieval error` or `Filter error` in `GETMAIL_ERR`, the MDA's error lines in `MDA_LOG` (procmail's own; dovecot-lda's `: Error:`, `: Fatal:`, `: Panic:` -- none from a delivery whose session logged its mail stored), new `DELIVER_LOG` lines but the `deferred:` ones (mail that stays put off is the `postfix` row's) |
 | `duplicates` | the mailbox host | among the files new since the last watch (by the arrival time their name starts with: `deliver` dates a file back), more than `DUP_MAX` copies of one mail (its ID: `My-Mail-ID`, else the `Message-ID`'s hash, else of its date, sender, subject and body -- MAILBOX) in one folder |
 | `maildir` | the mailbox host | procmail's `msg.*` files in a folder's root, where no client shows them; `MAIL_SPOOL` not empty |
 | `postfix` | the mailbox host | a `[postfix]` key differs from `postconf -h`, or the virtual file from `LOCAL_DOMAINS`; `postfix check` fails; mail in the deferred queue longer than `DEFER_WARN` (held or active mail is counted apart) |
@@ -1130,7 +1137,7 @@ Passwords are never in my-mail.conf, and never on a command line:
   it (getmail, send, sieve, or the `[watch] DOVECOT_CHECK_ACCOUNTS` probe).
   Dovecot logins that no program uses have a hash. Every other line, comment and section is
   kept byte for byte by a write.
-- a COPY, `[accounts] COPY` (`{data}/<user>/my-mail/accounts`: that user,
+- a COPY, `[accounts] COPY` (`{{data}}/<user>/my-mail/accounts`: that user,
   0600), holds only the accounts whose `USERS` name that user -- the copy of
   a user no `USERS` name any more holds none; a `USERS` name with no such
   user on a host owes no copy there. `--install-host go` writes it -- as
@@ -1244,7 +1251,11 @@ you, status shows watch's last verdict with its time.
   writes a temp file into the archive and removes it at once, so a job
   without its grant fails at its first run (and macOS asks for the grant
   then); it exits 1 (ERROR 313) while the archive refuses, the copies kept
-  queued.
+  queued. A flush the archive's volume gives no answer for
+  `ARCHIVE_FLUSH_STUCK_AFTER` (10m, started again by each copy written; not
+  while it waits for the lock) ends itself, exit 1 (ERROR 356): launchd
+  starts no other while one runs. The next run writes the copies, none twice.
+  `watch`'s `jobs` row FAILs while the job's last exit code is not 0.
 - the stamp job `<LAUNCHD_PREFIX>_stamp`: `my-mail mailbox stamp --since
   last go` as `LOCAL_USER` every `STAMP_INTERVAL`, started as the archive's
   job is (`ARCHIVE_JOB_PROGRAM`: it reads the archive too), its stderr in
@@ -1344,15 +1355,18 @@ The first one there wins; one there but unreadable -- its mode, a folder on the
 way, a link to nothing -- stops every run with ERROR 321 naming the file, the
 user and the file's owner and mode, never a run on the defaults alone; `status`
 shows it as its one FAIL row, `config`.
-`{user}`, `{host}`, `{home}`, `{data}`, `{log}` in a value are replaced;
-nothing else is (dovecot's `%u` and braces stay as written).
+`{{user}}`, `{{host}}`, `{{home}}`, `{{data}}`, `{{log}}` in a value are replaced,
+in one pass (a value filled in is not searched again), in every section but
+`[dovecot]` and `[macros]`, taken as written. The old form, `{user}`, stops every
+run (ERROR 357, naming the file, the key and the new form), and so does an
+unknown name, `{{usr}}` (ERROR 358); any other brace, `$` or `%u` stays as written.
 
 `/LINKS/default/site.conf`, when it exists, is read first (parsed, never run):
 its `CONFIG_SEARCH_DIR` is the search directory above, `CONFIG_OFFER_DIR` and
 `CONFIG_OFFER_NOTE` are where "no config found" offers one, and
-`DATA_BASE_DIR` / `LOG_BASE_DIR` are `{data}` / `{log}` -- the bases of every
-state and log path in the defaults (`{data}/{user}/my-mail`; state the users
-share: `{data}/my-mail/...`). Without it: `/var/db`, `/var/log`, no search
+`DATA_BASE_DIR` / `LOG_BASE_DIR` are `{{data}}` / `{{log}}` -- the bases of every
+state and log path in the defaults (`{{data}}/{{user}}/my-mail`; state the users
+share: `{{data}}/my-mail/...`). Without it: `/var/db`, `/var/log`, no search
 directory, no site offer. There but unreadable, a link to nothing, or behind a
 folder this user cannot search: an error (069), never the neutral values.
 
@@ -1630,6 +1644,41 @@ GPL-3.0 -- see `LICENSE`.
 
 What outside sources taught, one entry per source, newest first. A source can change: each entry is what
 it said when it was read.
+
+### 2026-12-24 06:11  #FROM:a socket passed between processes (SCM_RIGHTS; macOS 27.0, Darwin 27.0.0, measured on hub)
+
+- A socket sent over a unix socket whose sender closes its own copy before
+  the receiver has taken it may arrive shut down for reading: the first read
+  is EOF, writes still work. It never happened (0 of 40) while the sender
+  kept its copy open.
+- The likelier the longer it is under way, EOF per 100 tries:
+
+  | under way | 0 ms | 0.1 | 0.5 | 1 | 3 | 10 | 30 | 50 |
+  |---|---|---|---|---|---|---|---|---|
+  | unix socketpair | 0 | 3 | 13 | 7 | 36 | 45 | 85 | 96 |
+  | TCP | 0 | 0 | 2 | 5 | 24 | 30 | 67 | 94 |
+
+### 2026-12-24 05:50  #FROM:getmail 6.21.04 (its script `libexec/getmail`, and its logs of an outage)
+
+- Exit 127 is getmail's own "this run failed for an account or a message"
+  (`raise SystemExit(127)` after `go()`), not the shell's "command not found";
+  a failed import at start gives 127 too, with no run in getmail.out.
+- An account that fails (a timeout, a refused connection or login) still gets
+  its result line, `0 messages (0 bytes) retrieved, 0 skipped`, as an empty
+  mailbox does; only stderr says why: `<rc file>: timeout (...)`, no time in it.
+- A refused login (`getmailLoginRefusedError`) writes its stderr line and
+  leaves the exit code 0.
+- `Retrieval error: ...` and `Filter error (...)` name one message, on stderr,
+  without the account's rc file.
+
+### 2026-12-24 05:45  #FROM:getmailcore/utilities.py of getmail 6.21.04, and `/usr/bin/trash` (macOS 27.0, observed)
+
+- getmail writes an oldmail list to `<list>.tmp.<pid>`, opened
+  `O_CREAT|O_EXCL`, and renames it over the list: a file of that name left by
+  an earlier run is `[Errno 17] File exists`. A run that ends by an exception
+  removes its own; one killed outright cannot.
+- `trash <missing> <file>` moves the file and exits 5; with `-s` it stops at
+  the missing one.
 
 ### 2026-12-20 00:30  #FROM:doveadm 2.3.21.1 (observed on the mailbox host, a scratch maildir, no -u)
 

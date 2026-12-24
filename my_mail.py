@@ -81,10 +81,10 @@ if TYPE_CHECKING:  # imported where it is used: deliver and the jobs start witho
     import ssl
 
 SCRIPT_NAME: Final = "my-mail"
-SCRIPT_VERSION: Final = "v0.46"
+SCRIPT_VERSION: Final = "v0.49"
 # Optional provenance, stamped before a deploy; the build id (a hash of the
 # launcher and the modules) is what identifies the build.
-SCRIPT_COMMIT: Final = "d7cd824dd9"
+SCRIPT_COMMIT: Final = "8f5b51039f"
 # The tool's files beside the launcher: deployed into <tree>/lib/my-mail/.
 MODULES: Final = ("my_mail.py", "triage_rules.py")
 # The file that was started (set by entry()): jobs, installs and the tests run it.
@@ -109,6 +109,10 @@ class Err(Exception):
         self.code = code
         self.text = text
         self.rc = rc
+
+    def line(self) -> str:
+        """The one line a failed run ends with, on stderr."""
+        return f"ERROR {self.code} [{self.rc}]: {SCRIPT_NAME}: {self.text}"
 
 
 @dataclass
@@ -212,10 +216,11 @@ def hm() -> str:
 DEFAULT_CONFIG: Final = """\
 # my-mail config -- INI, one [section] per role. Read GLOBAL first, then the
 # machine's LOCAL file, section by section: a key in the local file wins.
-# {user} {host} {home} are replaced by the running user, the short host
-# name and the running user's home; {data} {log} by the site's bases
+# {{user}} {{host}} {{home}} are replaced by the running user, the short host
+# name and the running user's home; {{data}} {{log}} by the site's bases
 # (DATA_BASE_DIR, LOG_BASE_DIR of the site file, -h; without it /var/db,
-# /var/log). No inline comments after a value.
+# /var/log) -- in every section but [dovecot] and [macros], taken as written.
+# No inline comments after a value.
 
 [warn]
 # the relay transport: a command keeping README's CONTRACTS (the relay
@@ -233,7 +238,7 @@ STATE_GROUP = mail
 # the state of the user running my-mail: its queue and flood guard, and
 # sieve's -- sieve.state, and sieve-stage/, where the sieve commit helper
 # ([sieve] HELPER_INPUT) reads a saved record
-QUEUE_DIR = {data}/{user}/my-mail
+QUEUE_DIR = {{data}}/{{user}}/my-mail
 # flood guard: '<subject glob> <interval>' per line, first match wins;
 # interval 0 = never limited; 30s 15m 4h 2d
 FLOOD_LIMITS =
@@ -247,7 +252,7 @@ LOCAL_SENDMAIL = /usr/sbin/sendmail
 # the local path counts as proven for 2 x this after a passed --test-mail
 TEST_INTERVAL = 5m
 # where the last local test's result is kept (host-wide)
-LOCAL_TEST_STATE = {data}/my-mail/local-test
+LOCAL_TEST_STATE = {{data}}/my-mail/local-test
 # the program every root job of my-mail starts -- flush, heartbeat, watch
 # (--install-host), --test-mail (--install-mailhost) -- an absolute path;
 # empty: my-mail itself. A Full Disk Access launcher where MAILDIR is on a
@@ -305,7 +310,7 @@ ACCEPT_USER = my-mail
 RUNUSER = runuser
 # accept's state, owned by ACCEPT_USER: heartbeats, watch lines, counts, its
 # log -- a host where it exists IS the relay
-SERVER_STATE_DIR = {data}/my-mail/accept
+SERVER_STATE_DIR = {{data}}/my-mail/accept
 MAX_MAIL_BYTES = 1000000
 ACCEPT_LOG_LINES = 5000
 # at most this many mails an hour from one host (heartbeats and watch's mails
@@ -353,22 +358,27 @@ WATCHED_HOSTS =
 # relay-postfix: the relay's postfix log, read for bounces since the last watch
 JOURNALCTL = journalctl
 # its state: one file per host, written by watch, read by status (group STATE_GROUP)
-WATCH_STATE = {data}/my-mail/watch-state
+WATCH_STATE = {{data}}/my-mail/watch-state
 # heartbeats: a host whose last heartbeat is older FAILs (the mailbox host mails it)
 HEARTBEAT_MAX_AGE = 26h
 # queue: warnings waiting longer than this WARN; the archive queue's limit too
 QUEUE_WARN = 1h
 # postfix: mail deferred longer than this FAILs
 DEFER_WARN = 1h
-# fetch: getmail's files ({user}, {home} and ~/ are LOCAL_USER's); its last run
+# fetch: getmail's files ({{user}}, {{home}} and ~/ are LOCAL_USER's); its last run
 # older than FETCH_MAX_AGE FAILs; `fetch log`: one account retrieving more than
-# FETCH_MAX_BATCH in one run WARNs (a mass refetch), and so do new error lines
+# FETCH_MAX_BATCH in one run WARNs (a mass refetch), and so do a message
+# GETMAIL_ERR says getmail could not retrieve or filter and new error lines
 # of MDA_LOG, the log of [mailhost] MDA -- procmail's, or dovecot-lda's
 # log_path (its ': Error:', ': Fatal:' and ': Panic:' lines)
 GETMAIL_LOG = ~/.getmail.log
-GETMAIL_OUT = {log}/{user}/getmail.out
-GETMAIL_ERR = {log}/{user}/getmail.err
+GETMAIL_OUT = {{log}}/{{user}}/getmail.out
+GETMAIL_ERR = {{log}}/{{user}}/getmail.err
 GETMAIL_RCS = ~/.getmail/getmailrc-*
+# watch moves the temp files a killed getmail left beside GETMAIL_RCS
+# (oldmail-*.tmp.<pid>, that pid gone) to LOCAL_USER's Trash with this command,
+# the files as its arguments: a getmail given that pid could not write its own
+TRASH = /usr/bin/trash
 MDA_LOG = ~/.procmail.log
 FETCH_MAX_AGE = 2m
 FETCH_MAX_BATCH = 100
@@ -376,16 +386,16 @@ FETCH_MAX_BATCH = 100
 # among the files new since the last watch, FAIL
 DUP_MAX = 2
 # maildir: mail nobody reads -- LOCAL_USER's spool must stay empty
-MAIL_SPOOL = /var/mail/{user}
+MAIL_SPOOL = /var/mail/{{user}}
 # jobs: launchd jobs besides my-mail's own, '<label>:<interval>' (':exit' after
-# it: a non-zero exit code is a fault too) -- the mailbox host's local config
-# names getmail's job here; the postfix master is checked for 'loaded' only
+# it: a non-zero exit code is a fault too); the postfix master is checked for
+# 'loaded' only
 JOBS_EXTRA =
 POSTFIX_MASTER = com.apple.postfix.master
-# the stderr of my-mail's own macOS jobs, written by launchd ({user}: the
+# the stderr of my-mail's own macOS jobs, written by launchd ({{user}}: the
 # job's own -- root's for flush, heartbeat, watch and --test-mail, LOCAL_USER's
 # for triage); jobs WARNs on its new WARNING, ERROR and Traceback lines
-JOBS_ERR = {log}/{user}/my-mail/jobs.err
+JOBS_ERR = {{log}}/{{user}}/my-mail/jobs.err
 # dovecot: doveconf (with its -c) names the listen address; the certificate's
 # name to verify it against (empty: the chain only, no name) -- the mailbox
 # host's local config sets both
@@ -414,35 +424,39 @@ NEWSYSLOG_CONF = /etc/newsyslog.d/my-mail.conf
 # the user whose maildir local mail goes to
 LOCAL_USER = me
 # the group postfix's deliver runs with (my-mail's pipe transport, as
-# LOCAL_USER): one that may enter {data} and {log}, where
+# LOCAL_USER): one that may enter {{data}} and {{log}}, where
 # deliver keeps its state -- postfix gives a command only this one group
 DELIVER_GROUP = mail
 # that user's maildir (in LOCAL_USER's home when it starts with ~/)
 MAILDIR = ~/.maildir
-# the MDA deliver hands every mail to ({home} is the delivering user's)
+# the MDA deliver hands every mail to ({{home}} is the delivering user's)
 MDA = /opt/homebrew/bin/procmail
 # deliver's own log: any MDA stderr (even with rc 0), its notes, and why a mail
 # was put off ('deferred: ...'), each line with the mail's ID -- deliver writes nothing to stderr when it succeeds,
 # or getmail would count the mail as failed and fetch it again
-DELIVER_LOG = {log}/{user}/my-mail/deliver.log
+DELIVER_LOG = {{log}}/{{user}}/my-mail/deliver.log
 # macOS: the job <LAUNCHD_PREFIX>_stamp runs 'mailbox stamp --since last go'
 # every STAMP_INTERVAL, as the archive's job runs (ARCHIVE_JOB_PROGRAM) -- a
 # mail a client saved itself (Sent, Drafts) gets its My-Mail-ID; each mail
 # it stamps is one line in STAMP_LOG
 STAMP_INTERVAL = 15m
-STAMP_LOG = {log}/{user}/my-mail/stamp.log
+STAMP_LOG = {{log}}/{{user}}/my-mail/stamp.log
 # every 'mailbox stamp' leaves a mail that arrived less than this ago for a
 # later run: a draft its client may still save again
 STAMP_SETTLE = 1h
 # the archive (maildir++: .INCOMING, .OUTGOING) and where its copies wait
 # while it cannot be written (/backup not mounted)
 ARCHIVE = /backup/mail/archive
-ARCHIVE_QUEUE = {data}/{user}/my-mail/archive-queue
+ARCHIVE_QUEUE = {{data}}/{{user}}/my-mail/archive-queue
 # macOS: the job <LAUNCHD_PREFIX>_archive writes the queue into the archive
 # (archive flush) as LOCAL_USER when ARCHIVE_QUEUE changes, and every
 # ARCHIVE_INTERVAL for a change launchd missed -- postfix's deliver gets no
 # privacy grant for a removable volume, so it queues there
 ARCHIVE_INTERVAL = 15m
+# an 'archive flush' whose archive answers nothing for this long -- a call into
+# a hung volume never returns -- ends itself with an ERROR, its copies kept
+# queued for the next run; each copy written starts the time again
+ARCHIVE_FLUSH_STUCK_AFTER = 10m
 # the my-fda launcher it starts, which drops to LOCAL_USER:DELIVER_GROUP and
 # holds the volume's grant (Removable Volumes: one click at the screen, in
 # LOCAL_USER's session); --install-mailhost creates it with MY_FDA (my-fda
@@ -543,9 +557,9 @@ REPEAT_WINDOW = 24h
 AUTHSERV_ID = mx.example.org
 # the triage job (held warnings, missing heartbeats) runs this often
 TRIAGE_INTERVAL = 5m
-# state and log -- {user}, {home} and ~/ are LOCAL_USER's
-TRIAGE_STATE = {data}/{user}/my-mail
-TRIAGE_LOG = {log}/{user}/my-mail/triage.log
+# state and log -- {{user}}, {{home}} and ~/ are LOCAL_USER's
+TRIAGE_STATE = {{data}}/{{user}}/my-mail
+TRIAGE_LOG = {{log}}/{{user}}/my-mail/triage.log
 
 [find]
 # find, show, save (as you): doveadm with a dovecot config you can read --
@@ -589,7 +603,7 @@ REMOVAL_TASK =
 # the server when the command names none (empty: it must name one)
 DEFAULT_SERVER =
 # yours with HELPER_INPUT empty: made (0700, git init) when missing
-RECORDS = {data}/{user}/my-mail/sieve-records
+RECORDS = {{data}}/{{user}}/my-mail/sieve-records
 # how long edit and pull wait for the helper's answer; 30s 2m
 COMMIT_WAIT = 30s
 # the sieve commit helper's input (README, CONTRACTS): the commit is asked
@@ -653,8 +667,8 @@ SIEVE_TEST = /opt/homebrew/bin/sieve-test
 # submodule of the repository whose gitlink `password set` commits)
 SECRETS = /usr/local/etc/secrets
 # a user's copy of the passwords of the accounts whose USERS name them
-# ({user} {home}: that user's), written by --install-host go, 0600
-COPY = {data}/{user}/my-mail/accounts
+# ({{user}} {{home}}: that user's), written by --install-host go, 0600
+COPY = {{data}}/{{user}}/my-mail/accounts
 
 [postfix]
 # the mailbox host's postfix, applied key by key with postconf -e by
@@ -662,7 +676,7 @@ COPY = {data}/{user}/my-mail/accounts
 # is. my-mail's own, never set here: virtual_alias_maps (POSTFIX_VIRTUAL),
 # and the delivery -- mailbox_transport = mymail (its pipe service in
 # master.cf), mymail_destination_recipient_limit = 1, mailbox_command empty.
-default_transport = error:{host} sends no mail outside its own domains
+default_transport = error:{{host}} sends no mail outside its own domains
 notify_classes = resource, software, 2bounce
 """
 
@@ -772,6 +786,33 @@ def links_default_layers(base: str) -> list[str]:
     return [f for f in (glob_f, local_f) if f]
 
 
+# A placeholder in a config value is {{name}}, one of PLACEHOLDERS. The second
+# group is one written any other way ({name}, {:name:}, {{$name}}); ${name} and
+# %{name} are the shell's, postfix's and dovecot's own.
+PLACEHOLDERS: Final = ("user", "host", "home", "data", "log")
+PLACEHOLDER: Final = re.compile(r"\{\{(\w+)\}\}|(?<![$%])\{+[:$]?(" + "|".join(PLACEHOLDERS) + r"):?\}+")
+AS_WRITTEN: Final = ("dovecot", "macros")   # the sections whose values are never filled in
+
+
+def fill(raw: str, values: dict[str, str]) -> str:
+    """RAW with each {{name}} in VALUES replaced, in one pass: a value filled
+    in is never searched for names again. A name not in VALUES stays."""
+    return PLACEHOLDER.sub(lambda m: values.get(m[1] or "", m[0]), raw)
+
+
+def check_placeholders(f: str, p: configparser.ConfigParser) -> None:
+    """The one place a config file's placeholders are refused: P, read from F
+    alone, holds none in an old form and none of an unknown name."""
+    for s in p.sections():
+        for k, raw in p.items(s) if s not in AS_WRITTEN else ():
+            for m in PLACEHOLDER.finditer(raw):
+                if m[2]:
+                    raise Err("357", f"{f}: [{s}] {k}: {m[0]} is the old form -- write {{{{{m[2]}}}}}")
+                if m[1] not in PLACEHOLDERS:
+                    raise Err("358", f"{f}: [{s}] {k}: {m[0]} is no placeholder -- they are "
+                                     + " ".join(f"{{{{{n}}}}}" for n in PLACEHOLDERS))
+
+
 @dataclass
 class Config:
     files: list[str]
@@ -779,15 +820,14 @@ class Config:
     user: str = field(default_factory=lambda: pwd.getpwuid(os.getuid()).pw_name)
     site: Site = field(default_factory=Site)
 
-    def fill_site(self, raw: str) -> str:
-        """{data} and {log} replaced by the site's bases."""
-        return raw.replace("{data}", self.site.data_base_dir).replace("{log}", self.site.log_base_dir)
+    def bases(self) -> dict[str, str]:
+        """{{data}} and {{log}}: the site's bases."""
+        return {"data": self.site.data_base_dir, "log": self.site.log_base_dir}
 
     def expand(self, raw: str, user: str, home: str) -> str:
-        """A value with every form replaced: the site's (fill_site), {user}
-        {home} the given user's, {host} this host's short name."""
-        return (self.fill_site(raw).replace("{user}", user).replace("{host}", hostname_short())
-                .replace("{home}", home).strip())
+        """A value with every placeholder replaced: the site's bases, {{user}}
+        {{home}} the given user's, {{host}} this host's short name."""
+        return fill(raw, {**self.bases(), "user": user, "home": home, "host": hostname_short()}).strip()
 
     def get(self, section: str, key: str) -> str:
         return self.expand(self.parser.get(section, key, fallback=""), self.user, os.path.expanduser("~"))
@@ -866,10 +906,13 @@ def load_config(override: str | None, site: Site | None = None) -> Config:
     if not found:
         raise Err("004", no_config_offer(site))
     for f, text in found:
+        own = new_parser()
         try:
+            own.read_string(text, source=f)
             p.read_string(text, source=f)
         except configparser.Error as e:
             raise Err("005", f"{f}: {e}") from e
+        check_placeholders(f, own)
     return Config([f for f, _ in found], p, site=site)
 
 
@@ -2520,6 +2563,8 @@ GM_LINE: Final = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$")
 GM_FETCHED: Final = re.compile(r"\bmsgid (\S+) from <")  # 'not retrieved (seen)' lines name no sender
 GM_RETRIEVER: Final = re.compile(r"^\w+Retriever:(.*)@([^@:]+):\d+:\s*$")
 GM_RESULT: Final = re.compile(r"^\s*(\d+) messages? \(\d+ bytes?\) retrieved, (\d+) skipped")
+GM_FAILED: Final = 127  # getmail's exit code for a run in which an account or a message failed (not the shell's)
+GM_MESSAGE_ERROR: Final = re.compile(r"^(Retrieval|Filter) error\b")  # getmail.err: one message failed
 # an error line of MDA_LOG: procmail's own, or dovecot-lda's (log_path: '[<time> ]lda(<user>)<pid><session>:
 # Error: ...'), each from the line's start -- never a line of procmail's that only mentions the words
 # (' Subject: Error: ...', 'procmail: Match on "...lda: Fatal: "')
@@ -2780,8 +2825,11 @@ def fetch_row(x: Look) -> Piece:
 
 def fetch_runs_row(x: Look) -> Piece:
     """getmail's state: its last run recent (FETCH_MAX_AGE), and every account
-    fetched in its last 2 runs (the last may still be going) -- judged only
-    once getmail.out holds 2 runs, so a file just rotated is no fault."""
+    fetched in one of its last 2 runs (the last may still be going) -- judged
+    only once getmail.out holds 2 runs, so a file just rotated is no fault.
+    getmail prints '0 retrieved, 0 skipped' for an account that failed and for
+    an empty mailbox alike: a failure when getmail.err, written since
+    FETCH_MAX_AGE before the last run's end, names the account."""
     parts: list[str] = []
     accounts = getmail_accounts(user_path(x.c, "watch", "GETMAIL_RCS"))
     if not accounts:
@@ -2800,13 +2848,17 @@ def fetch_runs_row(x: Look) -> Piece:
         if len(runs) < 2:
             shown = f"last run {ran}: {len(runs)} run(s) in {out.name} -- the accounts are judged from 2"
         else:
-            res = {(u, s): (g, k) for u, s, g, k in getmail_results([ln for r in runs[-2:] for ln in r])[0]}
+            found = getmail_results([ln for r in runs[-2:] for ln in r])[0]
+            res = {(u, s): (g, k) for u, s, g, k in found}
             err = user_path(x.c, "watch", "GETMAIL_ERR")
             for a in accounts:
-                if (a.user, a.server) in res:
+                if any((u, s) == (a.user, a.server) and g + k > 0 for u, s, g, k in found):
                     continue
                 est = stat_of(err)
                 said = [ln for ln in tail_of(err).splitlines() if ln.startswith(f"{a.rc}:")]
+                failed = said and est and est.st_mtime >= mt - x.c.seconds("watch", "FETCH_MAX_AGE")
+                if (a.user, a.server) in res and not failed:
+                    continue
                 why = (f"{err.name} {clock(int(est.st_mtime), x.now)}: {said[-1][:160] if said else f'nothing for {a.rc}'}"
                        if est else f"no {err.name}")
                 parts.append(f"{a.name}: not fetched in getmail's last 2 runs -- {why}")
@@ -2821,8 +2873,9 @@ def fetch_runs_row(x: Look) -> Piece:
 def fetch_log_row(x: Look) -> Piece:
     """What getmail, the MDA and deliver logged since the last watch: delivery
     errors or a refetch loop (FAIL), an account retrieving more than
-    FETCH_MAX_BATCH in one run -- a mass refetch -- and the MDA's (MDA_ERROR)
-    and deliver's error lines (WARN). An event: what one window shows is taken
+    FETCH_MAX_BATCH in one run -- a mass refetch --, a message getmail could not
+    retrieve or filter (GM_MESSAGE_ERROR), and the MDA's (MDA_ERROR) and
+    deliver's error lines (WARN). An event: what one window shows is taken
     at first sight. The worst verdict wins, every one that is not ok is named."""
     mem = dict(x.memory("fetch log"))  # taken over only when the whole row is decided
     parts: list[tuple[Level, str]] = []
@@ -2839,16 +2892,18 @@ def fetch_log_row(x: Look) -> Piece:
         if got > batch:
             parts.append(("WARN", (f"{account_name(accounts, user, server)}: {got} retrieved, {skipped} skipped "
                                    f"[more than FETCH_MAX_BATCH {batch}]")))
+    ge = user_path(x.c, "watch", "GETMAIL_ERR")
+    em = new_errors_part([ln for ln in new_lines(mem, "getmail.err", ge) if GM_MESSAGE_ERROR.match(ln)], ge.name)
     pl = user_path(x.c, "watch", "MDA_LOG")
     pm = new_errors_part(mda_errors(new_lines(mem, "mda.log", pl)), pl.name)
     dl = user_path(x.c, "mailhost", "DELIVER_LOG")
     # a mail put off and delivered by a retry is no fault; one that stays put off is the `postfix` row's (DEFER_WARN)
     dm = new_errors_part([ln for ln in new_lines(mem, "deliver.log", dl)
                           if ln.strip() and not DELIVER_DEFERRED.match(ln)], dl.name)
-    parts += [p for p in (pm, dm) if p]
+    parts += [p for p in (em, pm, dm) if p]
     x.mem["fetch log"] = mem
     level: Level = "FAIL" if any(lv == "FAIL" for lv, _ in parts) else "WARN" if parts else "ok"
-    names = " ".join(p.name for p in (gpath, out, pl, dl))
+    names = " ".join(p.name for p in (gpath, out, ge, pl, dl))
     return Piece("fetch log", level, "; ".join(t for _, t in parts) if parts else f"nothing new is wrong [{names}]",
                  event=level != "ok")
 
@@ -3029,17 +3084,20 @@ def maildir_row(x: Look) -> Piece:
 @dataclass(frozen=True)
 class Job:
     """A launchd job the `jobs` row judges: its label, the interval it runs at
-    (0: started on demand -- judged for 'loaded' only), and whether a non-zero
-    last exit code is a fault of its own."""
+    (0: started on demand -- judged for 'loaded' only), whether a non-zero
+    last exit code is a fault of its own, and the one code that is none
+    because the `fetch` and `fetch log` rows judge what it reports."""
     label: str
     interval: int
     exit: bool = False
+    fetch_code: int = 0
 
 
 def jobs_of(c: Config) -> list[Job]:
-    """my-mail's own jobs on this host, the mailbox host's too -- getmail's
-    and stamp's from when --install-mailhost wrote their plists (before, no
-    FAIL for a job not installed yet; getmail's predecessor is JOBS_EXTRA's)
+    """my-mail's own jobs on this host, the mailbox host's too -- getmail's,
+    archive's and stamp's from when --install-mailhost wrote their plists
+    (before, no FAIL for a job not installed yet; getmail's predecessor is
+    JOBS_EXTRA's); archive's exits 1 while the archive refuses or hangs
     -- JOBS_EXTRA's ('<label>:<interval>[:exit]') and, on the mailbox host,
     the postfix master. A JOBS_EXTRA entry of another shape raises ValueError
     naming it."""
@@ -3050,10 +3108,11 @@ def jobs_of(c: Config) -> list[Job]:
     if mbox:
         jobs += [Job(f"{pre}_test-mail", c.seconds("warn", "TEST_INTERVAL")),
                  Job(f"{pre}_triage", c.seconds("triage", "TRIAGE_INTERVAL"))]
-        for name, interval, exit_ in (("getmail", c.seconds("mailhost", "FETCH_INTERVAL"), True),
-                                      ("stamp", c.seconds("mailhost", "STAMP_INTERVAL"), False)):
-            if (Path(c.get("warn", "LAUNCHD_DAEMON_DIR")) / f"{pre}_{name}.plist").is_file():
-                jobs.append(Job(f"{pre}_{name}", interval, exit_))
+        for job in (Job(f"{pre}_getmail", c.seconds("mailhost", "FETCH_INTERVAL"), True, GM_FAILED),
+                    Job(f"{pre}_archive", c.seconds("mailhost", "ARCHIVE_INTERVAL"), True),
+                    Job(f"{pre}_stamp", c.seconds("mailhost", "STAMP_INTERVAL"))):
+            if (Path(c.get("warn", "LAUNCHD_DAEMON_DIR")) / f"{job.label}.plist").is_file():
+                jobs.append(job)
     for e in c.words("watch", "JOBS_EXTRA"):
         parts = e.split(":")
         if len(parts) not in (2, 3) or not parts[0] or parts[2:] not in ([], ["exit"]):
@@ -3072,7 +3131,7 @@ def job_users(c: Config) -> tuple[str, ...]:
 
 
 def jobs_err_files(c: Config, users: Sequence[str]) -> dict[str, Path]:
-    """[watch] JOBS_ERR for each of USERS -- {user}, {home} and a leading ~/
+    """[watch] JOBS_ERR for each of USERS -- {{user}}, {{home}} and a leading ~/
     that user's; none when JOBS_ERR is empty."""
     raw = c.parser.get("watch", "JOBS_ERR", fallback="")
     files: dict[str, Path] = {}
@@ -3122,8 +3181,11 @@ def jobs_row(x: Look) -> Piece:
     """Every job of jobs_of() loaded, and run within max(2 x its interval,
     2 x WATCH_INTERVAL): launchd's run counter moved, or the job is running
     -- watch keeps per label the counter and when it last moved. The last
-    exit code counts only for ':exit' entries (flush exits 1 while a mail
-    waits; --test-mail is the local row's). Beside it, what my-mail's own
+    exit code counts only for ':exit' entries, getmail's job and the archive's
+    (flush exits 1 while a mail waits; --test-mail is the local row's) --
+    getmail's GM_FAILED
+    is shown, no fault here: one run failed for an account or a message, which
+    `fetch` and `fetch log` judge. Beside it, what my-mail's own
     jobs said on stderr since the last watch (jobs_err_part)."""
     lc = x.c.get("warn", "LAUNCHCTL")
     if not lc or shutil.which(lc) is None:
@@ -3137,6 +3199,7 @@ def jobs_row(x: Look) -> Piece:
     old = dict(mem)
     mem.clear()  # a label no longer judged is forgotten
     faults: list[str] = []
+    noted = ""
     fresh = 0
     for j in jobs:
         r = subprocess.run([lc, "print", f"system/{j.label}"], capture_output=True, check=False, timeout=30)
@@ -3153,7 +3216,9 @@ def jobs_row(x: Look) -> Piece:
             continue
         k = launchd_keys(text)
         code = re.match(r"-?\d+", k.get("last exit code", ""))  # '(never exited)' has none
-        if j.exit and code and int(code.group()) != 0:
+        if j.fetch_code and code and int(code.group()) == j.fetch_code:
+            noted = f"; {j.label}: last exit code {code.group()}, judged by `fetch` and `fetch log`"
+        elif j.exit and code and int(code.group()) != 0:
             faults.append(f"{j.label}: last exit code {code.group()}")
         if not j.interval:
             continue
@@ -3173,7 +3238,7 @@ def jobs_row(x: Look) -> Piece:
     if faults:
         return with_part(Piece("jobs", "FAIL", f"{'; '.join(faults)} [{len(jobs)} job(s)]"), part)
     return with_part(Piece("jobs", "ok", f"{len(jobs)} job(s) loaded and running on time"
-                                         + (f", {fresh} first seen now" if fresh else "")), part)
+                                         + (f", {fresh} first seen now" if fresh else "") + noted), part)
 
 
 DOVECOT_TIMEOUT: Final = 5         # seconds for connecting and waiting for an IMAP reply
@@ -4116,6 +4181,53 @@ def print_pieces(out: Out, pieces: list[Piece]) -> None:
             print(line, file=sys.stderr)
 
 
+# getmail's temp file of an oldmail list (what it fetched already): <list>.tmp.<pid>
+OLDMAIL_TMP: Final = re.compile(r"oldmail-.+\.tmp\.([1-9]\d{0,8})")
+
+
+def getmail_leftovers(c: Config) -> list[Path]:
+    """The temp files of getmail's oldmail lists whose run is gone."""
+    folder = user_path(c, "watch", "GETMAIL_RCS").parent
+    return sorted(p for p in folder.glob("oldmail-*")
+                  if (m := OLDMAIL_TMP.fullmatch(p.name)) and not pid_alive(int(m[1])))
+
+
+def trash_getmail_leftovers(c: Config, out: Out) -> None:
+    """getmail_leftovers moved to LOCAL_USER's Trash, as that user: getmail
+    creates its temp file only where none is, so a run given a killed run's
+    pid could not write its list. A failure is a WARNING; the next run tries
+    again."""
+    try:
+        left = getmail_leftovers(c)
+        if not left:
+            return
+        pw = pwd.getpwnam(c.get("mailhost", "LOCAL_USER"))
+        env = {**os.environ, "HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+               "PATH": c.get("warn", "JOB_PATH")}
+
+        def move() -> None:
+            try:
+                r = subprocess.run([c.get("watch", "TRASH"), *map(str, left)], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=60, env=env, check=False)
+            except (OSError, subprocess.SubprocessError) as e:
+                raise OSError(errno.EIO, f"[watch] TRASH did not run: {type(e).__name__}: {e}") from e
+            stay = sum(p.exists() for p in left)  # judged by the files, whatever TRASH's exit status says
+            if stay:
+                why = (r.stderr.decode(errors="replace").strip().splitlines() or ["(no stderr)"])[-1][:300]
+                raise OSError(errno.EIO, f"[watch] TRASH left {stay} of {len(left)} there [rc {r.returncode}] {why}")
+        as_user(pw, move)
+    except (OSError, Err) as e:
+        why = e.strerror if isinstance(e, OSError) and e.strerror else e
+        out.warn(f"watch: getmail's leftover temp files not moved to the Trash: {why}")
+        return
+    text = (f"watch: {len(left)} leftover temp file(s) of getmail moved to {pw.pw_name}'s Trash (of a killed run: a "
+            f"getmail given its pid could not write its own): {' '.join(map(str, left))}")
+    if out.quiet:
+        print(text, file=sys.stderr)
+    else:
+        out.msg(text)
+
+
 def cmd_watch(c: Config, out: Out) -> int:
     """The job: every row checked, the state written BEFORE anything is sent,
     then the changes mailed. A run that breaks warns about itself."""
@@ -4123,6 +4235,8 @@ def cmd_watch(c: Config, out: Out) -> int:
     if os.getuid() != 0 and not os.access(path if path.exists() else next(d for d in path.parents if d.exists()), os.W_OK):
         raise Err("047", f"watch writes {path} -- it is root's job ({SCRIPT_NAME} --install-host installs it); "
                          f"`{SCRIPT_NAME} status` shows the pieces as you", 2)
+    if is_mailbox_host(c):
+        trash_getmail_leftovers(c, out)
     try:
         st = watch_load(path)
         x, verdicts = look_at(c, out, st, {k: dict(r.mem) for k, r in st.rows.items()})
@@ -4536,12 +4650,14 @@ def id_tag(mid: str) -> str:
     return f".{mid}."
 
 
-def maildir_put(folder: Path, data: bytes, mid: str) -> Path:
+def maildir_put(folder: Path, data: bytes, mid: str, name: str = "") -> Path:
     """The maildir protocol: written into tmp/, renamed into new/; the ID in
-    the file name (id_tag), which a client's move to cur/ keeps."""
+    the file name (id_tag), which a client's move to cur/ keeps. NAME: the
+    file name of a caller that stores this mail again after an interrupt --
+    the same name replaces the first copy, so new/ never holds two."""
     for sub in ("tmp", "new", "cur"):
         (folder / sub).mkdir(parents=True, exist_ok=True)
-    name = f"{int(time.time())}.M{time.time_ns() % 1000000}P{os.getpid()}{id_tag(mid)}{hostname_short()}"
+    name = name or f"{int(time.time())}.M{time.time_ns() % 1000000}P{os.getpid()}{id_tag(mid)}{hostname_short()}"
     tmp = folder / "tmp" / name
     tmp.write_bytes(data)
     dst = folder / "new" / name
@@ -4581,19 +4697,53 @@ def archive_held(c: Config, wait: bool = True) -> Generator[bool, None, None]:
         yield held
 
 
-def archive_drain(c: Config) -> int:
+@contextlib.contextmanager
+def ended_when_stuck(limit: int, stuck: Callable[[], Err]) -> Generator[Callable[[], None], None, None]:
+    """Work on a volume that may hang: a call into it then never returns, so
+    no exception reaches it. Yields the function that says 'one more step
+    done'; LIMIT seconds without one, and the whole process ends with STUCK's
+    ERROR line and exit status -- by os._exit from a thread, the only code
+    still running. A lock it held is free then."""
+    step, done = threading.Event(), threading.Event()
+
+    def watch() -> None:
+        while step.wait(limit):
+            step.clear()  # before DONE is read: a step set after it is seen by the next wait
+            if done.is_set():
+                return
+        rc = 1
+        try:
+            e = stuck()
+            rc = e.rc
+            print(e.line(), file=sys.stderr, flush=True)
+        finally:
+            os._exit(rc)
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        yield step.set
+    finally:
+        done.set()
+        step.set()
+
+
+def archive_drain(c: Config, written: Callable[[], None] = lambda: None) -> int:
     """Every queued copy written into the archive, oldest first, recorded in
-    the index and taken from the queue once written; how many. Raises
-    PermissionError when the archive refuses one: it and the rest stay
-    queued. Called under archive_held, while the archive is there."""
+    the index and taken from the queue once written, WRITTEN called after
+    each; how many. Raises PermissionError when the archive refuses one: it
+    and the rest stay queued. A copy keeps its queue file's name in the
+    archive: one a killed run had stored but not taken from the queue is
+    replaced, not doubled. Called under archive_held, while the archive is
+    there."""
     arch, aq, index = Path(c.get("mailhost", "ARCHIVE")), Path(c.get("mailhost", "ARCHIVE_QUEUE")), archived_ids(c)
     n = 0
     for p in sorted(aq.glob("*.mail")) if aq.is_dir() else []:
         old, mid = p.read_bytes(), p.name.split(".")[1]
-        maildir_put(arch / archive_folder(c, old), old, mid)
+        maildir_put(arch / archive_folder(c, old), old, mid, f"{p.stem}.{hostname_short()}")
         with index.open("a") as fh:
             fh.write(mid + "\n")
         p.unlink()
+        written()
         n += 1
     return n
 
@@ -4647,26 +4797,37 @@ def cmd_archive(c: Config, out: Out, args: list[str]) -> int:
     archive). Nothing to do while the archive is not there; nothing queued,
     the archive still has to take a write (a temp file, gone at once), so a
     job without the volume's grant fails now, not once copies wait -- and
-    macOS asks for that grant at the first run. A refusal is Err 313, the
-    copies kept queued."""
+    macOS asks for that grant at the first run. A refusal is Err 313, an
+    archive that hangs for ARCHIVE_FLUSH_STUCK_AFTER Err 356 (hub 2026-12-22:
+    one hung flush held the queue for an hour, and launchd starts no other
+    while it runs), the copies kept queued."""
     if args != ["flush"]:
         raise Err("311", f"archive takes one word, 'flush' (got '{' '.join(args) or 'nothing'}')", 2)
     user, me = c.get("mailhost", "LOCAL_USER"), pwd.getpwuid(os.getuid()).pw_name
     if me != user:
         raise Err("312", f"archive flush runs as [mailhost] LOCAL_USER {user}, not as {me} -- the archive's copies are {user}'s", 2)
     arch, aq = Path(c.get("mailhost", "ARCHIVE")), Path(c.get("mailhost", "ARCHIVE_QUEUE"))
-    with archive_held(c):
+
+    def left() -> int:
+        return len(list(aq.glob("*.mail")))
+
+    def stuck() -> Err:
+        return Err("356", f"archive flush: {arch} hangs, no answer for [mailhost] ARCHIVE_FLUSH_STUCK_AFTER "
+                          f"{c.get('mailhost', 'ARCHIVE_FLUSH_STUCK_AFTER')} -- this run ended itself, {left()} still "
+                          f"queued in {aq} for the next one")
+
+    # the time starts once the queue is held: another writer may hold it for long, and rightly
+    with archive_held(c), ended_when_stuck(c.seconds("mailhost", "ARCHIVE_FLUSH_STUCK_AFTER"), stuck) as written:
         if not arch.is_dir():
             out.det(f"archive flush: {arch} not there -- the queue waits [{aq}]")
             return 0
         try:
-            n = archive_drain(c)
+            n = archive_drain(c, written)
             if not n:
                 with tempfile.TemporaryFile(dir=arch):
                     pass
         except PermissionError as e:
-            left = len(list(aq.glob("*.mail")))
-            raise Err("313", f"archive flush: {arch} refused a write ({e.strerror}: {e.filename}) -- {left} still queued "
+            raise Err("313", f"archive flush: {arch} refused a write ({e.strerror}: {e.filename}) -- {left()} still queued "
                              f"in {aq}; on macOS this process needs the volume's privacy grant "
                              f"([mailhost] ARCHIVE_JOB_PROGRAM)") from e
     if n:
@@ -9864,7 +10025,7 @@ def cmd_save(conf: Callable[[], Config], out: Out, args: list[str]) -> int:
 # =========================================================================
 
 def user_path(c: Config, section: str, key: str) -> Path:
-    """A [mailhost]/[triage] path as LOCAL_USER's -- {user}, {home} and a
+    """A [mailhost]/[triage] path as LOCAL_USER's -- {{user}}, {{home}} and a
     leading ~/ are that user's, whoever runs (root installs, me delivers)."""
     user = c.get("mailhost", "LOCAL_USER")
     try:
@@ -10636,7 +10797,19 @@ def refresh_copy(c: Config, out: Out, reader: str, current: Callable[[], bool], 
     """READER cannot read /LINKS, so it runs INSTALL_BIN and reads ETC_CONFIG --
     each brought to this build and to the config in effect when it differs
     (CURRENT, PUT), said in one line; where it cannot be written, left; a write
-    that fails is told to FAIL."""
+    that fails is told to FAIL. The build first, and the config only for this
+    build: an older one would read a new form as part of a path."""
+    ib = Path(c.get("warn", "INSTALL_BIN"))
+    if not same_build(ib):
+        if not os.access(next(d for d in ib.parents if d.exists()), os.W_OK):  # where its directories would be made
+            return
+        was = build_of(ib, lib_of(ib)) if ib.is_file() and lib_of(ib).is_dir() else "none"
+        try:
+            install_self(ib)
+        except OSError as e:
+            fail(f"{ib} not refreshed ({e}) -- {reader} stays at build {was}")
+            return
+        out.msg(f"{ib} refreshed to build {build_id()} (was {was}): {reader} runs this copy")
     ec = Path(c.get("warn", "ETC_CONFIG"))
     if not current() and os.access(next(d for d in ec.parents if d.exists()), os.W_OK):
         try:
@@ -10644,17 +10817,6 @@ def refresh_copy(c: Config, out: Out, reader: str, current: Callable[[], bool], 
             out.msg(f"{ec} rewritten from the config in effect: {reader} reads it")
         except OSError as e:
             fail(f"{ec} not rewritten ({e}) -- {reader} reads the old one")
-    ib = Path(c.get("warn", "INSTALL_BIN"))
-    top = next(d for d in ib.parents if d.exists())  # where the copy's directories would be made
-    if same_build(ib) or not os.access(top, os.W_OK):
-        return
-    was = build_of(ib, lib_of(ib)) if ib.is_file() and lib_of(ib).is_dir() else "none"
-    try:
-        install_self(ib)
-    except OSError as e:
-        fail(f"{ib} not refreshed ({e}) -- {reader} stays at build {was}")
-        return
-    out.msg(f"{ib} refreshed to build {build_id()} (was {was}): {reader} runs this copy")
 
 
 def xml_comment(text: str) -> str:
@@ -11054,7 +11216,7 @@ class Copy:
 
 
 def copy_path(c: Config, pw: pwd.struct_passwd) -> Path:
-    """PW's copy: [accounts] COPY, {user} and {home} that user's."""
+    """PW's copy: [accounts] COPY, {{user}} and {{home}} that user's."""
     return Path(c.expand(c.parser.get("accounts", "COPY", fallback=""), pw.pw_name, pw.pw_dir))
 
 
@@ -12408,16 +12570,15 @@ def cmd_install_host(c: Config, out: Out, args: list[str]) -> int:
 
 
 def effective_config(c: Config) -> str:
-    """The config in effect, every section, as one INI file -- {data} and {log}
-    filled in with this site's bases, so the copy needs no site file and a
-    build that predates them reads the same paths; {user} and the other forms
-    stay, they are whoever runs it."""
+    """The config in effect, every section, as one INI file -- {{data}} and
+    {{log}} filled in with this site's bases, so the copy needs no site file;
+    {{user}}, {{home}} and {{host}} stay, they are whoever runs it."""
     lines = [f"# written by {SCRIPT_NAME} from: {', '.join(c.files)} -- the config in effect, for the "
              "programs that cannot read /LINKS; edit those files, not this one"]
     for s in c.parser.sections():
         lines.append(f"\n[{s}]")
         for k, raw in c.parser.items(s):
-            v = c.fill_site(raw)
+            v = raw if s in AS_WRITTEN else fill(raw, c.bases())
             lines.append(f"{k} = {v}" if "\n" not in v else f"{k} =" + v.replace("\n", "\n    "))
     return "\n".join(lines) + "\n"
 
@@ -15699,9 +15860,9 @@ GETMAIL_OUT = {t}/gm/getmail.out
 GETMAIL_ERR = {t}/gm/getmail.err
 GETMAIL_RCS = {t}/gm/rc/getmailrc-*
 MDA_LOG = {t}/gm/procmail.log
-MAIL_SPOOL = {t}/spool/{{user}}
+MAIL_SPOOL = {t}/spool/{{{{user}}}}
 DOVECONF = {t}/doveconf
-JOBS_ERR = {t}/je/{{user}}/jobs.err
+JOBS_ERR = {t}/je/{{{{user}}}}/jobs.err
 [mailhost]
 LOCAL_USER = {pwd.getpwuid(os.getuid()).pw_name}
 GETMAIL_JOB_PROGRAM =
@@ -15728,7 +15889,7 @@ TRIAGE_STATE = {t}/ts
 TRIAGE_LOG = {t}/tl/triage.log
 [accounts]
 SECRETS = {t}/no-secrets
-COPY = {t}/lib/{{user}}/my-mail/accounts
+COPY = {t}/lib/{{{{user}}}}/my-mail/accounts
 """)
 
     def script(self, name: str, body: str) -> None:
@@ -16168,6 +16329,56 @@ def t_watch_failed(w: World, check: Checks) -> None:
           f"held by the flood guard [rcs {rcs}, {sent} sent]", all(rcs) and sent == 1)
 
 
+def t_watch_getmail_leftovers(w: World, check: Checks) -> None:
+    # 2026-12-22 00:38:21, getmail.err: 'getmailrc-MAIN: operation error during quit (failure opening
+    # .../oldmail-pop3...tmp.75954 ([Errno 17] File exists)' -- a file of 2024, left by a killed run of the same pid
+    fetch_world(w)
+    rc, bin_ = w.t / "gm" / "rc", w.t / "trashed"
+    bin_.mkdir()
+    ended = subprocess.Popen(["/usr/bin/true"])
+    ended.wait()
+    lst = rc / "oldmail-pop3.mailbox.org-995-alice@mailbox.org"
+    stale, other = Path(f"{lst}.tmp.{ended.pid}"), rc / f"oldmail-posteo.org-995-bob@posteo.ch.tmp.{ended.pid}"
+    running = Path(f"{lst}.tmp.{os.getpid()}")
+    for p in (lst, stale, other, running):
+        p.write_text("x")
+    keep = sorted(p.name for p in rc.iterdir() if p not in (stale, other))
+
+    def names() -> list[str]:
+        return sorted(p.name for p in rc.iterdir())
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS =\n[watch]\nTRASH = {w.t}/trash")
+    w.script("trash", f'echo "$HOME" > "{w.t}/trash.home"\nmv "$@" "{bin_}/"\n')
+    w.run("-Q", "watch")
+    check("watch, getmail's leftovers: no mailbox host -- nothing of ~/.getmail touched", stale.exists() and other.exists())
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    w.run("status")
+    check("status: only looks -- the leftovers stay", stale.exists() and other.exists())
+    w.script("lies", "exit 0\n")
+    w.script("fails", "echo no permission >&2\nexit 1\n")
+    for tool, why in (("lies", "[rc 0]"), ("fails", "[rc 1] no permission"), ("nowhere", "No such file")):
+        w.add_conf(f"[watch]\nTRASH = {w.t}/{tool}")
+        r = w.run("-Q", "watch")
+        e = [ln for ln in r.stderr.decode().splitlines() if ln.startswith("my-mail: WARNING: ") and "leftover" in ln]
+        check(f"watch, getmail's leftovers: a TRASH that {tool} -- one WARNING with its reason, the run goes on "
+              f"[rc {r.returncode}] {e}", r.returncode == 0 and len(e) == 1 and why in e[0] and stale.exists())
+    w.add_conf(f"[watch]\nTRASH = {w.t}/trash")
+    r = w.run("-Q", "watch")
+    said = [ln for ln in r.stderr.decode().splitlines() if "leftover" in ln]
+    check(f"watch, getmail's leftovers: the temp files whose run is gone moved to the Trash; the lists, a running "
+          f"getmail's temp file and the rc files stay {names()}",
+          r.returncode == 0 and names() == keep and {p.name for p in bin_.iterdir()} == {stale.name, other.name})
+    check(f"watch, getmail's leftovers: said under -Q too, with the files and the reason, and no trouble line {said}",
+          len(said) == 1 and stale.name in said[0] and "killed run" in said[0] and not JOB_TROUBLE.match(said[0]))
+    check("watch, getmail's leftovers: TRASH runs with LOCAL_USER's HOME",
+          w.read("trash.home").strip() == pwd.getpwuid(os.getuid()).pw_dir)
+    os.close(os.open(stale, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))  # as getmail's updatefile opens it
+    stale.unlink()
+    check("watch, getmail's leftovers: a getmail given the killed run's pid creates its temp file", True)
+    r = w.run("-Q", "watch")
+    check("watch, getmail's leftovers: a second run finds none and says nothing",
+          names() == keep and b"leftover" not in r.stderr)
+
+
 def t_watch_user(w: World, check: Checks) -> None:
     ro = w.t / "ro"
     ro.mkdir()
@@ -16271,6 +16482,24 @@ def t_test_mail(w: World, check: Checks) -> None:
           r.returncode != 0 and "cannot check as me" in e and "not reachable" not in e and "ERROR 018" in e)
 
 
+def own_process(code: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """CODE in a process of its own, my_mail imported as m, ARGS from sys.argv[1] on; an Err is its line on
+    stderr and its exit code. For a test that needs another sys.stdout or a patched module: both are one global
+    of the process, and the tests run side by side in it."""
+    pre = ("import io, sys\n"
+           f"sys.path[:0] = [{str(Path(__file__).resolve().parent)!r}]\n"
+           "import my_mail as m\n"
+           f"m._launcher, m._site_conf = {self_bin()!r}, m.Path({str(_site_conf)!r})\n"
+           "def run():\n    " + code.replace("\n", "\n    ") + "\n"
+           "try:\n    sys.exit(run())\nexcept m.Err as e:\n    print(e.line(), file=sys.stderr)\n    sys.exit(e.rc)\n")
+    return subprocess.run([sys.executable, "-I", "-S", "-c", pre, *args], capture_output=True, check=False, timeout=180)
+
+
+def local_test_2s(w: World) -> subprocess.CompletedProcess[bytes]:
+    """--test-mail on this world's mailbox host, waiting 2 s for its mail instead of 60."""
+    return own_process("return m.cmd_test_mail_local(m.load_config(sys.argv[1]), m.Out(), wait=2)", str(w.conf))
+
+
 def t_local(w: World, check: Checks) -> None:
     host = hostname_short()
     w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {host}\nFLOOD_LIMITS =\n    * 0\n")
@@ -16346,13 +16575,7 @@ def t_local(w: World, check: Checks) -> None:
     # where the listing does not see it, as lda.log says, and the wait is 2 s:
     w.add_conf(f"[watch]\nMDA_LOG = {w.t}/lda.log\n")
     (w.t / "slowlist").touch()
-    # judged by rc, the record and the files: the tests run side by side in threads, so a redirected
-    # sys.stdout (one global) may hold another test's lines, or lose this one's
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = cmd_test_mail_local(load_config(str(w.conf)), Out(), wait=2)
-    except Err:
-        rc = -1
+    rc = local_test_2s(w).returncode
     (w.t / "slowlist").unlink()
     check(f"local: a test mail dovecot-lda logged stored but a slow listing did not see in time -- recorded ok, "
           f"not FAILED [rc {rc}, {w.read('local-test').strip()}]",
@@ -16360,11 +16583,7 @@ def t_local(w: World, check: Checks) -> None:
           and len(w.files("held")) == 1)
     (w.t / "slowlist").touch()
     (w.t / "ldaerr").touch()
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = cmd_test_mail_local(load_config(str(w.conf)), Out(), wait=2)
-    except Err:
-        rc = -1
+    rc = local_test_2s(w).returncode
     (w.t / "ldaerr").unlink()
     (w.t / "slowlist").unlink()
     check("local: ...but a test mail whose line in lda.log is an Error is still FAILED",
@@ -16498,14 +16717,9 @@ def local_deferred(w: World, check: Checks) -> None:
         pq.chmod(0o755)
         (w.t / "slowlist").touch()
         (w.t / "ldaerr").touch()
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                cmd_test_mail_local(load_config(str(w.conf)), Out(), wait=2)
-        except Err:
-            pass
-        finally:
-            (w.t / "ldaerr").unlink()
-            (w.t / "slowlist").unlink()
+        local_test_2s(w)
+        (w.t / "ldaerr").unlink()
+        (w.t / "slowlist").unlink()
         return w.read("local-test").strip()
     older = row % ("deferred", "$((sent - 600))", "warn-mail@site.test", ', "delay_reason": "an older test"')
     other = row % ("deferred", "$sent", "someone@site.test", ', "delay_reason": "another sender"')
@@ -16958,7 +17172,7 @@ def t_triage_warn_in(w: World, check: Checks) -> None:
     # 2026-12-07 22:52, hub: item 2026-12-07_225230-hub-1 -- a piece of two words, deliver still v0.7
     r = w.run("deliver", "--account", "mbox", stdin=warning(
         "hub", "my-mail: fetch log calm again, ok since 21:51 -- nothing new is wrong"
-               " [.getmail.log getmail.out lda.log deliver.log]"))
+               " [.getmail.log getmail.out getmail.err lda.log deliver.log]"))
     log = w.read("tl/triage.log").splitlines()[-1]
     check(f"warn-in: ...a piece of two words too ('fetch log calm again') [{log}]",
           r.returncode == 0 and w.read("wi.in").count("--END--") == n_in and not mine()
@@ -17081,9 +17295,9 @@ def t_config(w: World, check: Checks) -> None:
           got.startswith("321 ") and "(a link to nothing)" in got)
     check("config: a file not there -> None, the search goes on", read_config_file(str(w.t / "none")) is None)
     q = new_parser()
-    q.read_string("[dovecot]\nmail_location = maildir:~/Maildir:INDEX=/var/%u\nns = { a }\n[warn]\nQUEUE_DIR = /v/{user}/x\n")
+    q.read_string("[dovecot]\nmail_location = maildir:~/Maildir:INDEX=/var/%u\nns = { a }\n[warn]\nQUEUE_DIR = /v/{{user}}/x\n")
     cfg = Config(["x"], q)
-    check("config: {user} is replaced; dovecot's %u and braces are left as they are",
+    check("config: {{user}} is replaced; dovecot's %u and braces are left as they are",
           cfg.get("warn", "QUEUE_DIR") == f"/v/{cfg.user}/x" and cfg.get("dovecot", "mail_location").endswith("%u")
           and cfg.get("dovecot", "ns") == "{ a }")
     names = sorted(n[2:] for n in globals() if n.startswith("t_"))
@@ -17091,10 +17305,67 @@ def t_config(w: World, check: Checks) -> None:
           names == sorted(n for n in TESTS if n not in tr.TESTS))
 
 
+def t_config_placeholders(w: World, check: Checks) -> None:
+    """A placeholder is {{name}}: the old form and an unknown name stop the run
+    naming the file, the key and what to write; another program's braces do not."""
+    f = w.t / "ph.conf"
+    site = Site("/srv/data", "/srv/log")
+
+    def load(text: str) -> tuple[str, Config | None]:
+        f.write_text(text)
+        if "MY_MAIL_CONFIG" in os.environ:
+            return "$MY_MAIL_CONFIG set: it wins over the file", None
+        try:
+            return "", load_config(str(f), site)
+        except Err as e:
+            return f"{e.code} {e.text}", None
+    # the site's own line, 2026-12-24: the sieve commit helper's request folder
+    got, c = load("[sieve]\nHELPER_INPUT = {{data}}/my-sudo-helper/input\n")
+    path = c.get("sieve", "HELPER_INPUT") if c else got
+    check(f"placeholders: HELPER_INPUT = {{{{data}}}}/my-sudo-helper/input gives the path {{data}} gave [{path}]",
+          path == "/srv/data/my-sudo-helper/input")
+    got, _ = load("[sieve]\nHELPER_INPUT = {data}/my-sudo-helper/input\n")
+    check(f"placeholders: the old form is refused naming file, key and the new one [{got}]",
+          got == f"357 {f}: [sieve] HELPER_INPUT: {{data}} is the old form -- write {{{{data}}}}")
+    env = {k: v for k, v in os.environ.items() if k != "MY_MAIL_CONFIG"}
+    r = subprocess.run([sys.executable, "-I", "-S", self_bin(), "--config", str(f), "status"],
+                       capture_output=True, check=False, env=env)
+    check(f"placeholders: ...status shows it as its one FAIL row, exit 1 [rc {r.returncode}] {r.stdout.decode()!r}",
+          r.returncode == 1 and f"config          FAIL    ERROR 357: {f}: [sieve] HELPER_INPUT: " in r.stdout.decode())
+    r = subprocess.run([sys.executable, "-I", "-S", self_bin(), "--config", str(f), "flush"],
+                       capture_output=True, check=False, env=env)
+    check(f"placeholders: ...and every other verb stops on it [rc {r.returncode}] {r.stderr.decode()!r}",
+          r.returncode == 1 and r.stderr.startswith(b"ERROR 357 [1]: "))
+    bad = {t: load(f"[warn]\nQUEUE_DIR = /v/{t}/x\n")[0] for n in PLACEHOLDERS
+           for t in (f"{{{n}}}", f"{{:{n}:}}", f"{{{{${n}}}}}", f"{{{{{n}}}", f"{{{n}}}}}")}
+    wrong = [t for t, e in bad.items() if not e.endswith(f"{t} is the old form -- write {{{{{t.strip('{}:$')}}}}}")]
+    check(f"placeholders: each name in any old or half form is refused naming the new one [{len(bad)} tried] {wrong}",
+          len(bad) == 25 and not wrong)
+    got, _ = load("[warn]\nQUEUE_DIR = /v/{{usr}}/x\n")
+    check(f"placeholders: an unknown name is refused, the known ones listed [{got}]",
+          got == f"358 {f}: [warn] QUEUE_DIR: {{{{usr}}}} is no placeholder -- they are "
+                 "{{user}} {{host}} {{home}} {{data}} {{log}}")
+    theirs = "a:${user} b:%{host} c:%u d:{ home } e:{SCHEME} f:{{.Names}} g:$user"
+    got, c = load(f"[postfix]\nx = {theirs}\n[dovecot]\ny = {{user}}\n[macros]\nz = find {{log}} {{{{data}}}}\n")
+    ec = effective_config(c) if c else ""
+    check(f"placeholders: ${{x}}, %{{x}} and other programs' braces stay as written, and so do [dovecot] and [macros] [{got}]",
+          c is not None and c.get("postfix", "x") == theirs and "\nz = find {log} {{data}}\n" in ec and "\ny = {user}\n" in ec)
+    p = new_parser()
+    p.read_string("[warn]\nQUEUE_DIR = {{data}}/{{user}}\n")
+    v = Config(["x"], p, user="{{host}}", site=Site("/d/{{log}}", "/l")).get("warn", "QUEUE_DIR")
+    check(f"placeholders: a value filled in is never searched again [{v}]", v == "/d/{{log}}/{{host}}")
+    got, c = load(DEFAULT_CONFIG)
+    check(f"placeholders: what --create-config prints is read, comments in the new form too [{got}]",
+          c is not None and all(m[1] in PLACEHOLDERS for m in PLACEHOLDER.finditer(DEFAULT_CONFIG)))
+    got, c = load(effective_config(c) if c else "{user}")
+    check(f"placeholders: ETC_CONFIG as written is read back to the same values [{got}]",
+          c is not None and c.get("warn", "QUEUE_DIR") == f"/srv/data/{c.user}/my-mail")
+
+
 def t_site_conf(w: World, check: Checks) -> None:
     """The site file's values when it is there, the neutral ones when it is
     not, an error when it is there but unreadable or not plain KEY="value";
-    {data} and {log} in a default are its bases, filled in for the copy the
+    {{data}} and {{log}} in a default are its bases, filled in for the copy the
     programs outside /LINKS read; the search reads its directory, under both
     names; the offer names its offer directory with the note, never the farm."""
     t, user = w.t, pwd.getpwuid(os.getuid()).pw_name
@@ -17141,8 +17412,8 @@ def t_site_conf(w: World, check: Checks) -> None:
           and c.get("warn", "LOCAL_TEST_STATE") == f"/srv/data/{SCRIPT_NAME}/local-test"
           and user_path(c, "triage", "TRIAGE_LOG") == Path(f"/srv/log/{lu}/{SCRIPT_NAME}/triage.log"))
     ec = effective_config(c)
-    check("site: the copy for the programs outside /LINKS has the bases filled in, {user} left for its runner",
-          "{data}" not in ec and "{log}" not in ec and f"QUEUE_DIR = /srv/data/{{user}}/{SCRIPT_NAME}\n" in ec)
+    check("site: the copy for the programs outside /LINKS has the bases filled in, {{user}} left for its runner",
+          "{{data}}" not in ec and "{{log}}" not in ec and f"QUEUE_DIR = /srv/data/{{{{user}}}}/{SCRIPT_NAME}\n" in ec)
     (farm / SCRIPT_NAME).write_text("[warn]\nREMOTE = bare.test\n")
     # $MY_MAIL_CONFIG would win over any search: never unset here, the tests run side by side
     found = load_config(None, site) if "MY_MAIL_CONFIG" not in os.environ else c
@@ -18029,6 +18300,13 @@ def t_local_copy(w: World, check: Checks) -> None:
     r = w.run("--test-mail")
     check("local copy: a copy of another build is brought back to this one",
           same_build(ib) and "refreshed to build" in r.stdout.decode())
+    m.write_bytes(m.read_bytes() + b"# old\n")
+    w.add_conf("[triage]\nFLAP_WINDOW = 25m")
+    m.with_name(m.name + ".new").mkdir()    # a directory where install_self writes its temp file
+    r = w.run("--test-mail")
+    check("local copy: a build that cannot be brought here keeps its own ETC_CONFIG -- never a newer config beside it",
+          not same_build(ib) and "not refreshed" in r.stdout.decode() + r.stderr.decode()
+          and "FLAP_WINDOW = 20m" in ec.read_text())
 
 
 def t_launcher(w: World, check: Checks) -> None:
@@ -18125,7 +18403,7 @@ def t_install_mailhost(w: World, check: Checks) -> None:
           and lines[-2].startswith(" >>> install-mailhost: all "))
     check("install-mailhost go: the virtual file maps each LOCAL_DOMAINS domain to LOCAL_USER",
           re.search(r"(?m)^@a\.test +\S+$", w.read("virtual")) is not None and "@b.test" in w.read("virtual"))
-    check("install-mailhost go: the [postfix] keys set, {host} filled in, virtual_alias_maps names the file",
+    check("install-mailhost go: the [postfix] keys set, {{host}} filled in, virtual_alias_maps names the file",
           pc.get("default_transport") == f"error:{hostname_short()} sends no mail outside its own domains"
           and pc.get("virtual_alias_maps") == f"texthash:{t}/virtual"
           and pc.get("notify_classes") == "resource, software, 2bounce")
@@ -18631,6 +18909,50 @@ def t_fetch_ok(w: World, check: Checks) -> None:
           p.level == "FAIL" and "no getmail run recorded" in p.text)
 
 
+def t_fetch_failed_account(w: World, check: Checks) -> None:
+    """The mailbox host, 2026-12-23 13:36-13:45: the provider timed out in six
+    runs, and getmail printed '0 retrieved, 0 skipped' for the account."""
+    conf = fetch_world(w)
+    g = w.t / "gm"
+    good, bad = gm_run((0, 8999), (0, 136)), gm_run((0, 0), (0, 136))
+    (g / "getmail.out").write_text(good + bad * 2)
+    gm_append(g / "getmail.err", "getmailrc-MAIN: timeout ([Errno 60] Operation timed out)\n" * 2)
+    p = fetch_look(conf, {})
+    check(f"fetch: an account timing out in the last 2 runs, its result '0 retrieved, 0 skipped' -- FAIL naming it "
+          f"and getmail's error [{p.text}]", p.level == "FAIL" and "bob:" not in p.text
+          and "MAIN: not fetched in getmail's last 2 runs -- getmail.err " in p.text and "Operation timed out" in p.text)
+    for runs, what in ((good + bad, "the last run alone"), (bad + good, "the run before the last alone")):
+        (g / "getmail.out").write_text(runs)
+        p = fetch_look(conf, {})
+        check(f"fetch: ...in {what} -- ok, one failed run is no fault [{p.text}]", p.level == "ok")
+    (g / "getmail.out").write_text(bad * 2)
+    os.utime(g / "getmail.err", (time.time() - 3600, time.time() - 3600))
+    p = fetch_look(conf, {})
+    check(f"fetch: '0 retrieved, 0 skipped' twice, getmail.err's last line an hour old -- an empty mailbox: ok [{p.text}]",
+          p.level == "ok" and "MAIN 0 retrieved 0 skipped" in p.text)
+    (g / "getmail.err").write_text("getmailrc-bob: timeout ([Errno 60] Operation timed out)\n")
+    p = fetch_look(conf, {})
+    check(f"fetch: ...getmail.err's new line another account's -- ok too [{p.text}]", p.level == "ok")
+
+
+def t_fetch_getmail_err(w: World, check: Checks) -> None:
+    conf = fetch_world(w)
+    ge = w.t / "gm" / "getmail.err"
+    ge.write_text("Retrieval error: old\n")
+    mem: dict[str, dict[str, str]] = {}
+    check("fetch log: what getmail.err held before the first watch judges nothing", log_look(conf, mem).level == "ok")
+    gm_append(ge, "getmailrc-MAIN: timeout ([Errno 60] Operation timed out)\nDelivery error (command x 1 error (75, y))\n")
+    p = log_look(conf, mem)
+    check(f"fetch log: an account's failure (the `fetch` row's) and a delivery error (getmail.log's) in getmail.err -- "
+          f"ok [{p.text}]", p.level == "ok")
+    gm_append(ge, "Retrieval error: server offered it\nServer for x is broken; offered message 7 but failed to provide it.\n"
+                  "Filter error (filter x returned 1)\n")
+    p = log_look(conf, mem)
+    check(f"fetch log: a message getmail could not retrieve and one its filter failed on -- WARN, 2 [{p.text}]",
+          p.level == "WARN" and "2 " in p.text and "Filter error (filter x returned 1)" in p.text and "getmail.err" in p.text)
+    check("fetch log: ...once", log_look(conf, mem).level == "ok")
+
+
 def t_fetch_errors(w: World, check: Checks) -> None:
     conf = fetch_world(w)
     gl = w.t / "gm" / "getmail.log"
@@ -18872,7 +19194,7 @@ def t_duplicates_new(w: World, check: Checks) -> None:
 def t_maildir_stray(w: World, check: Checks) -> None:
     conf = mailhost_world(w)
     md, now = w.t / "md", int(time.time())
-    w.add_conf(f"[watch]\nMAIL_SPOOL = {w.t}/spool/{{user}}")
+    w.add_conf(f"[watch]\nMAIL_SPOOL = {w.t}/spool/{{{{user}}}}")
     spool = w.t / "spool" / pwd.getpwuid(os.getuid()).pw_name
 
     def look() -> Piece:
@@ -18899,7 +19221,7 @@ def t_maildir_stray(w: World, check: Checks) -> None:
     (md / ".Mine" / "msg.Xy12").unlink()
     spool.write_text("x" * 1234)
     p = look()
-    check("maildir: a spool that is not empty -- FAIL, its path and size ({user} is LOCAL_USER)",
+    check("maildir: a spool that is not empty -- FAIL, its path and size ({{user}} is LOCAL_USER)",
           p.level == "FAIL" and p.text == f"{spool} not empty [1234 bytes]")
 
 def jobs_world(w: World, mailhost: bool) -> Callable[[], Config]:
@@ -19000,6 +19322,17 @@ def t_jobs_getmail(w: World, check: Checks) -> None:
     p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
     check(f"jobs: loaded -- judged as the old getmail job was, its exit code too [{p.text}]",
           p.level == "FAIL" and f"{pre}_getmail: last exit code 1" in p.text)
+    lc_job(w, f"{pre}_getmail", 3, code="127")
+    p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
+    check(f"jobs: exit 127, getmail's own code for a run that failed for an account or a message (2026-12-23 13:38:55, "
+          f"the provider timing out) -- ok, the code shown with the rows that judge it [{p.text}]",
+          p.level == "ok" and p.text.startswith("8 job(s) loaded")
+          and f"{pre}_getmail: last exit code 127, judged by `fetch` and `fetch log`" in p.text)
+    lc_job(w, "eu.test.getmail", 3, code="127")
+    p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
+    check(f"jobs: a JOBS_EXTRA ':exit' job's 127 is a fault as any other code [{p.text}]",
+          p.level == "FAIL" and "eu.test.getmail: last exit code 127" in p.text)
+    lc_job(w, "eu.test.getmail", 3)
     lc_job(w, f"{pre}_getmail", 3)
     p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
     check(f"jobs: loaded, exit 0 -- ok, 8 jobs [{p.text}]", p.level == "ok" and p.text.startswith("8 job(s) loaded"))
@@ -19715,8 +20048,8 @@ def t_logs_floor(w: World, check: Checks) -> None:
 def t_logs_install(w: World, check: Checks) -> None:
     conf = mailhost_world(w)
     ns = w.t / "nsd" / "my-mail.conf"
-    w.add_conf(f"[watch]\nNEWSYSLOG_CONF = {ns}\nGETMAIL_LOG = ~/.getmail.log\nGETMAIL_OUT = {{log}}/{{user}}/getmail.out\n"
-               f"GETMAIL_ERR = {{log}}/{{user}}/getmail.err\nMDA_LOG = ~/.procmail.log")  # the forms expanded
+    w.add_conf(f"[watch]\nNEWSYSLOG_CONF = {ns}\nGETMAIL_LOG = ~/.getmail.log\nGETMAIL_OUT = {{{{log}}}}/{{{{user}}}}/getmail.out\n"
+               f"GETMAIL_ERR = {{{{log}}}}/{{{{user}}}}/getmail.err\nMDA_LOG = ~/.procmail.log")  # the forms expanded
     c = conf()
     user = c.get("mailhost", "LOCAL_USER")
     lines: list[str] = []
@@ -19729,8 +20062,8 @@ def t_logs_install(w: World, check: Checks) -> None:
     rules = [ln.split("\t") for ln in (ns.read_text() if ns.exists() else "").splitlines() if not ln.startswith("#")]
     home = pwd.getpwnam(user).pw_dir
     log = c.site.log_base_dir
-    check("logs install go: written 0644, one rule per mail log and per jobs' stderr -- absolute paths, {log} the "
-          "site's, {user} and ~/ LOCAL_USER's, then root's", ins.changed and ns.stat().st_mode & 0o777 == 0o644
+    check("logs install go: written 0644, one rule per mail log and per jobs' stderr -- absolute paths, {{log}} the "
+          "site's, {{user}} and ~/ LOCAL_USER's, then root's", ins.changed and ns.stat().st_mode & 0o777 == 0o644
           and [r[0] for r in rules] == [os.path.join(home, ".getmail.log"), f"{log}/{user}/getmail.out",
                                         f"{log}/{user}/getmail.err", os.path.join(home, ".procmail.log"),
                                         f"{w.t}/je/{user}/jobs.err", f"{w.t}/je/root/jobs.err"])
@@ -22256,7 +22589,7 @@ def secrets_world(w: World, record: str = OTHER_SECTIONS) -> tuple[Path, Path]:
         (s / RECORD_IN).chmod(0o400)
         (s / "my-mail").chmod(0o500)
     me = pwd.getpwuid(os.getuid()).pw_name
-    w.add_conf(f"[accounts]\nSECRETS = {s}\nCOPY = {t}/lib/{{user}}/my-mail/accounts\n"
+    w.add_conf(f"[accounts]\nSECRETS = {s}\nCOPY = {t}/lib/{{{{user}}}}/my-mail/accounts\n"
                f"[account:MAIN]\nLOGIN = alice@mbox.test\nPOP3_HOST = pop3.mbox.test\nSMTP_HOST = smtp.mbox.test\n"
                f"USERS = {me}\n"
                f"[account:bob]\nLOGIN = bob@mbox.test\nPOP3_HOST = pop3.mbox.test\nUSERS = {me}\n"
@@ -22675,7 +23008,7 @@ def t_accounts_empty_secrets(w: World, check: Checks) -> None:
     t = w.t
     me = pwd.getpwuid(os.getuid()).pw_name
     (t / "esec").mkdir()
-    w.add_conf(f"[accounts]\nSECRETS = {t}/esec\nCOPY = {t}/lib/{{user}}/my-mail/accounts\n"
+    w.add_conf(f"[accounts]\nSECRETS = {t}/esec\nCOPY = {t}/lib/{{{{user}}}}/my-mail/accounts\n"
                f"[account:MAIN]\nLOGIN = alice@mbox.test\nPOP3_HOST = pop3.mbox.test\nUSERS = {me}\n")
     c = wconf(w)
     check("accounts: an uninitialised secrets submodule (an empty folder) is no secrets repository -- no row",
@@ -23131,7 +23464,7 @@ def gen_world(w: World) -> Callable[[], Config]:
     cp.write_text(f"# x\n[MAIN]\npassword = {SENTINEL}\n\n[bob]\npassword = s3cr3t\n")
     cp.chmod(0o600)
     w.add_conf(f"[watch]\nGETMAIL_RCS = {t}/gm/rc/getmailrc-*\nGETMAIL_LOG = ~/.getmail.log\n"
-               f"[accounts]\nSECRETS = {t}/sec\nCOPY = {t}/lib/{{user}}/my-mail/accounts\n"
+               f"[accounts]\nSECRETS = {t}/sec\nCOPY = {t}/lib/{{{{user}}}}/my-mail/accounts\n"
                f"[account:MAIN]\nLOGIN = alice@mailbox.org\nPOP3_HOST = pop3.mailbox.org\nPOP3_DELETE_AFTER = 180\n"
                f"USERS = {me}\n"
                f"[account:bob]\nLOGIN = bob@posteo.ch\nPOP3_HOST = posteo.org\nPOP3_DELETE_AFTER = 60\n"
@@ -23242,6 +23575,9 @@ def t_archive_job(w: World, check: Checks) -> None:
     w.add_conf(f"[mailhost]\nDELIVER_GROUP = {g}\n")
     bin_, etc = conf().get("warn", "INSTALL_BIN"), conf().get("warn", "ETC_CONFIG")
     p = t / "ld" / "org.example.my-mail_archive.plist"
+    label = "org.example.my-mail_archive"
+    check(f"archive job: not judged by the jobs row before it is installed {[j.label for j in jobs_of(conf())]}",
+          label not in [j.label for j in jobs_of(conf())])
     ins, lines = items(lambda ins: install_archive_job_item(conf(), ins, f"{t}/je/err"), True)
     txt = p.read_text() if p.exists() else ""
     xs = "".join(f"    <string>{x}</string>\n" for x in [bin_, "--config", etc, "-Q", "archive", "flush"])
@@ -23255,6 +23591,9 @@ def t_archive_job(w: World, check: Checks) -> None:
           and f"<key>StandardErrorPath</key><string>{t}/je/err</string>" in txt)
     ins, lines = items(lambda ins: install_archive_job_item(conf(), ins, f"{t}/je/err"), True)
     check(f"archive job, run again at once: nothing to change {lines}", not ins.changed and lines[0].startswith("[ ok ]"))
+    jobs = {j.label: j for j in jobs_of(conf())}
+    check(f"archive job: judged by the jobs row once installed, every 15m, its exit code too {jobs.get(label)}",
+          jobs.get(label) == Job(label, 900, True))
     direct = txt
     w.add_conf("[mailhost]\nARCHIVE_JOB_PROGRAM = my-fda-my-mail-archive\n")
     ins, lines = items(lambda ins: install_archive_job_item(conf(), ins, f"{t}/je/err"), True)
@@ -23437,6 +23776,107 @@ def t_archive_lock_held(w: World, check: Checks) -> None:
               f"{f.stderr!r}]",
               f.returncode == 0 and len(w.files("arch/.INCOMING/new")) == before + 1
               and not [p for p in w.files("aq") if p.suffix == ".mail"])
+
+
+ARCHIVE_STUCK_TEST: Final = """
+import os
+import sys
+import time
+
+import my_mail as mm
+
+how, fifo, real = sys.argv[1], sys.argv[2], mm.maildir_put
+calls = []
+
+
+def hang(*_a, **_k):
+    os.open(fifo, os.O_WRONLY)  # no reader ever: the call stays in the kernel, as one on a hung volume
+
+
+def put(*a, **k):
+    calls.append(a)
+    if how == "slow":
+        time.sleep(1.2)
+    if how == "second" and len(calls) == 2:
+        hang()
+    done = real(*a, **k)
+    if how == "renamed":
+        hang()
+    return done
+
+
+mm.maildir_put = put
+if how == "probe":
+    mm.tempfile.TemporaryFile = hang
+sys.argv = ["my-mail", "archive", "flush"]
+mm.entry(sys.argv[0])
+"""
+
+
+def t_archive_stuck(w: World, check: Checks) -> None:
+    """hub 2026-12-22: an `archive flush` held archive-queue.lock from between 21:31 and 22:11 until 23:05, when a
+    step reloaded the archive's job; launchd starts no other while one runs, and no row of watch named the job."""
+    conf = jobs_world(w, True)
+    fifo = w.t / "hung-volume"
+    os.mkfifo(fifo)
+    (w.t / "arch").mkdir()
+    w.add_conf("[mailhost]\nARCHIVE_FLUSH_STUCK_AFTER = 2s\nARCHIVE_JOB_PROGRAM = /launcher\n")
+
+    def flush(how: str) -> tuple[int | None, str]:
+        pr = subprocess.Popen([sys.executable, "-c", ARCHIVE_STUCK_TEST, how, str(fifo)],
+                              cwd=Path(__file__).resolve().parent, env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            o, e = pr.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pr.kill()  # as the step's reload did
+            pr.communicate()
+            return None, "still hanging after 15s"
+        return pr.returncode, (o + e).decode()
+
+    def queued() -> int:
+        return len([p for p in w.files("aq") if p.suffix == ".mail"])
+
+    def subjects() -> list[str]:
+        return sorted(str(email.message_from_bytes(p.read_bytes())["Subject"]) for p in w.files("arch/.INCOMING/new"))
+
+    want: list[str] = []
+    for how, mails, left, what in (
+            ("second", 3, 2, "the second of 3 copies hangs"),
+            ("renamed", 1, 1, "it hangs once the copy is in the archive, before it left the queue"),
+            ("probe", 0, 0, "nothing queued, the write that tries the archive hangs")):
+        for i in range(mails):
+            w.run("deliver", "--account", "mbox", stdin=f"Message-ID: <{how}{i}@x>\nSubject: {how} {i}\n\nb\n".encode())
+            want.append(f"{how} {i}")
+        rc, said = flush(how)
+        check(f"archive flush, {what}: ends by itself, exit 1, ERROR 356 naming the archive, the limit and the "
+              f"copies left [{rc} {said!r} {queued()} queued]",
+              rc == 1 and f"ERROR 356 [1]: my-mail: archive flush: {w.t}/arch hangs" in said
+              and "ARCHIVE_FLUSH_STUCK_AFTER 2s" in said and f"{left} still queued" in said and queued() == left)
+        r = w.run("archive", "flush")
+        check(f"...the next run: the lock is free, every copy in the archive once, the queue empty "
+              f"[{r.returncode} {r.stderr!r} {subjects()}]",
+              r.returncode == 0 and not queued() and subjects() == sorted(want)
+              and not w.files("arch/.INCOMING/tmp"))
+    for i in range(3):
+        w.run("deliver", "--account", "mbox", stdin=f"Message-ID: <slow{i}@x>\nSubject: slow {i}\n\nb\n".encode())
+        want.append(f"slow {i}")
+    rc, said = flush("slow")
+    check(f"archive flush, 3 copies of 1.2s each, longer together than the 2s: it moves on, so it is not ended "
+          f"[{rc} {said!r}]", rc == 0 and not queued() and subjects() == sorted(want))
+
+    c = conf()
+    pre, plists = c.get("warn", "LAUNCHD_PREFIX"), Path(c.get("warn", "LAUNCHD_DAEMON_DIR"))
+    plists.mkdir(parents=True, exist_ok=True)
+    (plists / f"{pre}_archive.plist").write_text("")
+    for j in (*JOBS_OWN, *JOBS_MBOX):
+        lc_job(w, f"{pre}_{j}", 3)
+    lc_job(w, "eu.test.getmail", 3)
+    lc_job(w, "com.apple.postfix.master", 0)
+    lc_job(w, f"{pre}_archive", 3, "running", "1")  # the next run hangs too: running, the last one ended stuck
+    p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
+    check(f"jobs: the archive's job, its last flush ended as stuck -- FAIL naming it [{p.level} {p.text}]",
+          p.level == "FAIL" and p.text.startswith(f"{pre}_archive: last exit code 1"))
 
 
 def t_getmail_job(w: World, check: Checks) -> None:
@@ -26340,6 +26780,38 @@ def t_suite_err_wording(w: World, check: Checks) -> None:
           f"[line {' '.join(found) or 'none'}]", not found)
 
 
+def stream_swaps(src: str) -> list[int]:
+    """The line of each place in SRC that gives the process another sys.stdin, stdout or stderr: an assignment
+    (in a tuple too), contextlib's redirect_*, a setattr on sys."""
+    std, redirects = ("stdin", "stdout", "stderr"), ("redirect_stdout", "redirect_stderr")
+    found: list[int] = []
+    for n in ast.walk(ast.parse(src)):
+        if isinstance(n, ast.Attribute):
+            on_sys = isinstance(n.value, ast.Name) and n.value.id == "sys"
+            if n.attr in redirects or (on_sys and n.attr in std and isinstance(n.ctx, ast.Store)):
+                found.append(n.lineno)
+        elif isinstance(n, ast.Name):
+            if n.id in redirects:
+                found.append(n.lineno)
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr"
+              and [a.id for a in n.args[:1] if isinstance(a, ast.Name)] == ["sys"]):
+            found.append(n.lineno)
+    return sorted(found)
+
+
+def t_suite_no_stream_swap(w: World, check: Checks) -> None:
+    # hub, 2026-12-23 18:46: sieve-push-keys failed in the commit gate and passed alone -- it checks that a push
+    # leaves sys.stdout as it was, and stamp-progress, local and tests-titles, in threads beside it, redirected it
+    every = ("import contextlib, sys\nsys.stdout = x\na, sys.stdin = 1, y\nwith contextlib.redirect_stdout(x):\n    pass\n"
+             "with redirect_stderr(x):\n    pass\nsetattr(sys, 'stderr', x)\nold = sys.stdout\nprint(1, file=sys.stderr)\n")
+    check(f"the suite: ADVERSARIAL: every way to swap a standard stream is found, reading one is none "
+          f"[lines {stream_swaps(every)}]", stream_swaps(every) == [2, 3, 4, 6, 8])
+    found = [f"{f.name}:{n}" for f in (Path(__file__), Path(str(tr.__file__))) for n in stream_swaps(f.read_text())]
+    check(f"the suite: no standard stream swapped in the code -- sys.stdout is one global, and the tests run side by "
+          f"side in threads: another test prints into it or sees it changed (a CapOut, or own_process) "
+          f"[{' '.join(found) or 'none'}]", not found)
+
+
 def t_suite_no_patch(w: World, check: Checks) -> None:
     # hub, 2026-12-09 22:44: install-host-job-program patched remote_access_items in-process; install-host-slot
     # and install-host-cannot, in threads beside it, called the mock -- '[]' and 'died: FileNotFoundError'
@@ -26430,17 +26902,13 @@ def t_tests_titles(w: World, check: Checks) -> None:
     # 2026-11-30, hub: 'ok 159 - mailbox-mh-read' and 'ok 173 - sieve-push-unseen' never came -- each ended while
     # sieve-push-keys had sys.stdout swapped for its StringIO, and the runner printed through sys.stdout
     k = TESTS.index("mailbox_mh_read") + 1
-    tap, thief, real_out = io.StringIO(), io.StringIO(), sys.stdout
-    try:
-        sys.stdout = thief
-        rc = run_selected([(k, "mailbox_mh_read")], tap)
-    finally:
-        sys.stdout = real_out
-    ran = re.findall(r"(?m)^(?:not )?ok \d+ - .*$", tap.getvalue())
-    check(f"tests: ADVERSARIAL: a test that swaps sys.stdout while another ends takes no TAP line -- the runner "
-          f"writes to the stream it was given [rc {rc}: {' | '.join(ran)}; taken: {thief.getvalue().count('ok ')}]",
-          rc == 0 and tap.getvalue().startswith("1..1\n") and ran == [f"ok {k} - mailbox-mh-read"]
-          and "ok " not in thief.getvalue())
+    r = own_process("tap, sys.stdout = sys.stdout, sys.stderr\n"
+                    "return m.run_selected([(int(sys.argv[1]), 'mailbox_mh_read')], tap)", str(k))
+    tap, taken = r.stdout.decode(), r.stderr.decode()
+    ran = re.findall(r"(?m)^(?:not )?ok \d+ - .*$", tap)
+    check(f"tests: ADVERSARIAL: sys.stdout swapped while a test ends takes no TAP line -- the runner "
+          f"writes to the stream it was given [rc {r.returncode}: {' | '.join(ran)}; taken: {taken!r}]",
+          r.returncode == 0 and tap.startswith("1..1\n") and ran == [f"ok {k} - mailbox-mh-read"] and not taken)
 
 
 # hub, 2026-12-14: getmail's backlog, fetched at 11:11 after an outage -- its fetch line on top, the
@@ -26777,10 +27245,9 @@ def t_stamp_progress(w: World, check: Checks) -> None:
     big = [md_put(md / "INCOMING", f"17000001{i:02}.M{i}P1.test", raw_mail(f"in {i}")) for i in range(100)]
     ticks = itertools.count()
     pace = Pacer(60.0, lambda: float(next(ticks)))
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        found = unstamped(small, Out(), "archive:Sent", pace) + unstamped(big, Out(), "archive:INCOMING", pace)
-    lines = buf.getvalue().splitlines()
+    out = CapOut()
+    found = unstamped(small, out, "archive:Sent", pace) + unstamped(big, out, "archive:INCOMING", pace)
+    lines = out.lines
     check(f"stamp reading: a line each 60 s, counted across folders -- 50 s in Sent, then 100 s in INCOMING "
           f"-> lines at 60 s and 120 s [{lines} {len(found)}]",
           len(found) == 150 and lines == ["archive:INCOMING: read 9 of 100 mail(s)",
@@ -26789,11 +27256,10 @@ def t_stamp_progress(w: World, check: Checks) -> None:
     for i in range(100):
         md_put(md / "Trash", f"M{i}P1.test", raw_mail(f"no arrival epoch {i}"), None, 1_700_000_200 + i)
     ticks = itertools.count()
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        ready, later = settled_mails(md / "Trash", 0.0, 1_700_000_289.0, Out(), "archive:Trash",
-                                     Pacer(60.0, lambda: float(next(ticks))))
-    lines = buf.getvalue().splitlines()
+    out = CapOut()
+    ready, later = settled_mails(md / "Trash", 0.0, 1_700_000_289.0, out, "archive:Trash",
+                                 Pacer(60.0, lambda: float(next(ticks))))
+    lines = out.lines
     check(f"stamp listing: a line each 60 s too, while a folder's 100 mails are listed and dated -> lines at 60 s, "
           f"120 s and 180 s [{lines} {len(ready)} {later}]",
           len(ready) == 90 and later == 10 and lines == ["archive:Trash: listed 59 mail(s)",
@@ -27522,13 +27988,13 @@ def t_apple_mail(w: World, check: Checks) -> None:
           r.returncode == 1 and b"ERROR 319" in r.stderr)
 
 
-TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch",
+TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
                 "probe", "test_mail", "local", "deliver", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
-                "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
+                "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
                 "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",
-                "fetch_ok", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
+                "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
                 "rules_tested", "mailbox_kinds", "mailbox_id", "mailbox_merge", "mailbox_merge_refused",
                 "mailbox_merge_mbox", "mailbox_merge_interrupt", "mailbox_convert", "mailbox_duplicates",
                 "mailbox_diff", "mailbox_cli", "mailbox_merge_many", "mailbox_merge_archive", "mailbox_merge_plus",
@@ -27543,7 +28009,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "password_as_user", "mailbox_put", "mailbox_put_big", "mailbox_put_refused", "mailbox_seen_rm", "mailbox_seen_expunged", "mailbox_change_bounded", "mailbox_seen_nested", "macros", "find_folder_exact",
                 "find_interactive", "find_remote",
                 "mailbox_mh_kinds", "mailbox_convert_mh", "mailbox_convert_tree", "mailbox_convert_tree_refused",
-                "mailbox_mh_read", "getmail_rc", "getmail_job", "archive_job", "stamp_job", "archive_flush", "archive_launcher", "archive_lock_held", "dovecot_passwd", "password_hash", "password_inbox_probe",
+                "mailbox_mh_read", "getmail_rc", "getmail_job", "archive_job", "stamp_job", "archive_flush", "archive_launcher", "archive_lock_held", "archive_stuck", "dovecot_passwd", "password_hash", "password_inbox_probe",
                 "password_dovecot_hash", "password_reset",
                 "status_generated", "dovecot_import", "dovecot_switch", "dovecot_acl_order", "dovecot_refused", "dovecot_acl_reach", "dovecot_status",
                 "sieve_protocol", "sieve_tls", "sieve_push_unseen", "sieve_push_readback", "sieve_push_keys", "sieve_diff_edit", "sieve_edit_check",
@@ -27606,8 +28072,8 @@ def run_tests_titles(path: str) -> int:
 def run_selected(sel: list[tuple[int, str]], tap: TextIO) -> int:
     """TAP on TAP: '1..N' first, then 'ok K - <title>' per test of SEL (K: its
     place in TESTS) as it ends; the tests run side by side, each in a world of
-    its own. TAP is held from the start, never looked up as sys.stdout: a test
-    may swap that global, and a line printed meanwhile would land in its buffer."""
+    its own. TAP is held from the start, never looked up as sys.stdout: a line
+    printed while that global is swapped would land in the other stream."""
     import concurrent.futures as cf
     global _site_conf
     print(f"1..{len(sel)}", file=tap, flush=True)
@@ -27882,7 +28348,8 @@ Everyday:
   watch               the job: the same pieces judged, a change mailed once
                       2 runs agree, daily while it lasts, once ok again; its
                       line (host, worst verdict, interval, time) left for the
-                      relay's next tick
+                      relay's next tick; on the mailbox host the temp files of
+                      killed getmail runs go to the Trash
   probe               does the relay answer THIS host now (run mail status)?
                       exit 0 or non-zero
   accept <HOST>       RELAY ONLY: started by the relay transport as
@@ -27912,7 +28379,8 @@ Everyday:
                       queued, ARCHIVE still takes a write (a temp file, gone
                       at once); exit 0 written or nothing to do (no archive:
                       the queue waits), 1 refused (a privacy grant the
-                      volume needs), 2 misuse
+                      volume needs) or ARCHIVE hangs, no answer for
+                      ARCHIVE_FLUSH_STUCK_AFTER, 2 misuse
 {SIEVE_HELP}
 Mailboxes (maildir or mbox, recognised by what they are; MH is read):
 {MAILBOX_HELP}
@@ -28010,7 +28478,7 @@ first, then this machine's, local wins per key -- else ~/.{SCRIPT_NAME}.conf,
 /etc/{SCRIPT_NAME}.conf, /usr/local/etc/{SCRIPT_NAME}.conf. One there but
 unreadable stops every run (ERROR 321) -- `status` shows it as its one FAIL row.
 {_site_conf}, when there, is read first: CONFIG_SEARCH_DIR, and the
-bases that {{data}} and {{log}} in the state and log paths stand for
+bases that {{{{data}}}} and {{{{log}}}} in the state and log paths stand for
 (DATA_BASE_DIR, LOG_BASE_DIR; /var/db and /var/log without the file).
 There but unreadable: an error.
 """
@@ -28214,7 +28682,7 @@ def entry(launcher: str) -> NoReturn:
     try:
         sys.exit(main(sys.argv[1:]))
     except Err as e:
-        print(f"ERROR {e.code} [{e.rc}]: {SCRIPT_NAME}: {e.text}", file=sys.stderr)
+        print(e.line(), file=sys.stderr)
         sys.exit(e.rc)
     except KeyboardInterrupt:
         print(f"{SCRIPT_NAME}: interrupted (Ctrl-C) -- {_stop}", file=sys.stderr)
