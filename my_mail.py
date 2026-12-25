@@ -10100,27 +10100,56 @@ def index_ids(db: sqlite3.Connection, needs: list[Need]) -> set[int] | None:
     return sets[0].intersection(*sets[1:]) if sets else None
 
 
+def drop_to_local_user(c: Config) -> None:
+    """When running as root and LOCAL_USER is another user, permanently drop
+    privileges to LOCAL_USER (groups, gid, uid, HOME/USER/LOGNAME) and update
+    C.user so index files, locks and outputs belong to LOCAL_USER."""
+    if os.geteuid() != 0:
+        return
+    user = c.get("mailhost", "LOCAL_USER")
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        raise Err("097", f"[mailhost] LOCAL_USER = {user}: no such user on {hostname_short()}", 2) from None
+    if pw.pw_uid == os.getuid() and pw.pw_uid == os.geteuid():
+        return
+    os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid)[:os.sysconf("SC_NGROUPS_MAX")])
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ["HOME"] = pw.pw_dir
+    os.environ["USER"] = pw.pw_name
+    os.environ["LOGNAME"] = pw.pw_name
+    c.user = pw.pw_name
+
+
 def index_place(c: Config, where: str, verb: str, line: list[str]) -> tuple[Path, str, str, str]:
     """Validate host, LOCAL_USER and store path BEFORE taking the index lock
-    (Err 085, 097, 300 at once). Returns (sqlite_path, store_arg, label, what)."""
+    (Err 085, 097, 300 at once); root drops to LOCAL_USER. Returns
+    (sqlite_path, store_arg, label, what)."""
     hosts = c.words("warn", "LOCAL_MAILBOX_HOSTS")
     if not is_mailbox_host(c):  # the remote shell parses the line again: quoted twice
         raise Err("085", f"no dovecot mailbox on {hostname_short()} "
                          + (f"(the mailbox host is {hosts[0]}) -- --in <MAILBOX>, or: {ssh_line(hosts[0], line)}"
                             if hosts
                             else "(no LOCAL_MAILBOX_HOSTS) -- --in <MAILBOX>"), 2)
-    user, me = c.get("mailhost", "LOCAL_USER"), pwd.getpwuid(os.geteuid()).pw_name
+    user = c.get("mailhost", "LOCAL_USER")
     try:
-        pwd.getpwnam(user)
+        pw = pwd.getpwnam(user)
     except KeyError:
         raise Err("097", f"[mailhost] LOCAL_USER = {user}: no such user on {hostname_short()}", 2) from None
+    if os.geteuid() == 0 and (pw.pw_uid != os.getuid() or pw.pw_uid != os.geteuid()):
+        drop_to_local_user(c)
+    try:
+        me = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        me = f"uid {os.geteuid()}"
     if me != user:
         what = "archive's" if where == "archive" else "mailbox's"
-        raise Err("300", f"{verb}{' --in archive' if where == 'archive' else ''}: run it as LOCAL_USER {user}, "
-                         f"not as {me} -- {user} keeps the {what} index", 2)
-    base = Path(c.get("mailhost", "ARCHIVE_QUEUE")).parent
+        raise Err("300", f"{verb}{' --in archive' if where == 'archive' else ''}: run it as LOCAL_USER {user} "
+                         f"(or root), not as {me} -- {user} keeps the {what} index", 2)
+    base = user_path(c, "mailhost", "ARCHIVE_QUEUE").parent
     if where == "archive":
-        store = c.get("mailhost", "ARCHIVE")
+        store = str(user_path(c, "mailhost", "ARCHIVE"))
         b = box_of(store)
         want(b, ("archive",), "[mailhost] ARCHIVE must be an archive (.INCOMING + .OUTGOING)")
         return base / ARCHIVE_WORDS, store, "archive index", "archive's"
@@ -23771,6 +23800,79 @@ def t_index_resolve(w: World, check: Checks) -> None:
           f"[{head_swap}]",
           len(head_swap) == 2 and head_swap[0] == 1
           and "0 mails" in str(head_swap[1]))
+
+    # Probe 4 (decision #1, 2026-12-25): root drops to LOCAL_USER for find/show/save; other non-root gets ERROR 300
+    root_dl = t / "root_dl"
+    root_dl.mkdir()
+    root_code = (
+        "import json, os, pwd, shutil, sys\n"
+        f"sys.path[:0] = [{str(Path(__file__).resolve().parent)!r}]\n"
+        "import my_mail as m\n"
+        "from pathlib import Path\n"
+        f"conf = {str(w.conf)!r}\n"
+        f"md = Path({str(t / 'md')!r})\n"
+        f"idx = Path({str(t / MAILDIR_WORDS)!r})\n"
+        f"dl = Path({str(root_dl)!r})\n"
+        "if md.exists(): shutil.rmtree(md)\n"
+        "for s in ('cur', 'new', 'tmp'): (md / s).mkdir(parents=True)\n"
+        "m_a = m.raw_mail('root drop', 'hello root\\n', extra='My-Mail-ID: a1b2c3d4e5f6\\n')\n"
+        "(md / 'cur' / 'A:2,S').write_bytes(m_a)\n"
+        "if idx.exists(): idx.unlink()\n"
+        "real = os.getuid()\n"
+        "pw = pwd.getpwuid(real)\n"
+        "state = [0, 0]\n"
+        "calls = []\n"
+        "os.getuid = lambda: state[0]\n"
+        "os.geteuid = lambda: state[1]\n"
+        "def r_groups(g): calls.append(['setgroups', list(g)])\n"
+        "def r_gid(g): calls.append(['setgid', g])\n"
+        "def r_uid(u): calls.append(['setuid', u]); state[0] = state[1] = u\n"
+        "os.setgroups, os.setgid, os.setuid = r_groups, r_gid, r_uid\n"
+        "def run_as_root(fn, argv):\n"
+        "    state[0] = state[1] = 0\n"
+        "    out = m.CapOut()\n"
+        "    c = m.load_config(conf)\n"
+        "    c.user = 'root'\n"
+        "    rc = fn(lambda: c, out, argv)\n"
+        "    return rc, '\\n'.join(out.lines), c.user, os.environ.get('USER'), os.environ.get('HOME')\n"
+        "f_res = run_as_root(m.cmd_find, ['hello'])\n"
+        "s_res = run_as_root(m.cmd_show, ['a1b2c3d4e5f6'])\n"
+        "sv_res = run_as_root(m.cmd_save, ['a1b2c3d4e5f6', str(dl), '--mail'])\n"
+        "# Non-root other user still gets ERROR 300\n"
+        "c_other = m.load_config(conf)\n"
+        "state[0] = state[1] = real + 4242\n"
+        "try:\n"
+        "    m.cmd_find(lambda: c_other, m.CapOut(), ['hello'])\n"
+        "    other_err = 'none'\n"
+        "except m.Err as e:\n"
+        "    other_err = f'{e.code}:{e.rc}'\n"
+        "print(json.dumps({'calls': calls, 'find': list(f_res), 'show': list(s_res), "
+        "'save': list(sv_res), 'saved': [p.name for p in dl.iterdir()], 'other': other_err, "
+        "'idx': idx.is_file()}))\n"
+    )
+    rpr = subprocess.run([sys.executable, "-I", "-S", "-c", root_code], capture_output=True, check=False, timeout=60)
+    rres: dict[str, object] = json.loads(rpr.stdout or b"{}") if rpr.returncode == 0 else {}
+    def rlist(key: str) -> list[object]:
+        v = rres.get(key)
+        return v if isinstance(v, list) else []
+    rcalls: list[list[object]] = [c for c in rlist("calls") if isinstance(c, list)]
+    pw = pwd.getpwuid(os.getuid())
+    f_r, s_r, sv_r, sv_files = rlist("find"), rlist("show"), rlist("save"), rlist("saved")
+    check(f"find/show/save as root: drops setgroups->setgid->setuid to LOCAL_USER and succeeds "
+          f"[{rpr.returncode} {[c[0] for c in rcalls]} {f_r[:1]} {s_r[:1]} {sv_r[:1]} "
+          f"{rpr.stderr.decode()[-250:]!r}]",
+          rpr.returncode == 0
+          and [c[0] for c in rcalls] == ["setgroups", "setgid", "setuid"] * 3
+          and all(c[1] == pw.pw_gid for c in rcalls if c[0] == "setgid")
+          and all(c[1] == pw.pw_uid for c in rcalls if c[0] == "setuid")
+          and all(isinstance(c[1], list) and pw.pw_gid in c[1] for c in rcalls if c[0] == "setgroups")
+          and len(f_r) == 5 and f_r[0] == 0 and "a1b2c3d4e5f6" in str(f_r[1])
+          and f_r[2] == pw.pw_name and f_r[3] == pw.pw_name and f_r[4] == pw.pw_dir
+          and len(s_r) == 5 and s_r[0] == 0 and "ID:      a1b2c3d4e5f6" in str(s_r[1])
+          and len(sv_r) == 5 and sv_r[0] == 0 and len(sv_files) == 1 and "[a1b2c3d4e5f6].eml" in str(sv_files[0])
+          and rres.get("idx") is True)
+    check(f"find as non-root other user: still refused with ERROR 300, rc 2 [{rres.get('other')}]",
+          rres.get("other") == "300:2")
 
 
 def t_save(w: World, check: Checks) -> None:

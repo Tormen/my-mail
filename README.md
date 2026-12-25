@@ -1006,7 +1006,8 @@ treated as "no match". A near-miss is answered with the filter meant
 mailbox on the mailbox host (`[mailhost] MAILDIR`) through its word and ID
 index, `maildir-words.sqlite` beside `ARCHIVE_QUEUE`, and `--in archive`
 searches `archive-words.sqlite` the same way (SQLite FTS5, the stdlib's;
-run as `LOCAL_USER`, whose files they are). Each run first brings the index
+run as `LOCAL_USER`, whose files they are -- `root` drops to `LOCAL_USER`,
+other users get ERROR 300). Each run first brings the index
 level: a folder whose `cur/` and `new/` kept their times since it was last
 read whole is not even listed; in another the mails gone are dropped and the
 new ones read once each (a first build reads the whole store; Ctrl-C keeps
