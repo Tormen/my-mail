@@ -262,7 +262,20 @@ instead of bouncing it.
   the archive's job writes it (the jobs, below); `status`'s `space` row
   WARNs past `QUEUE_WARN`. The maildir is: while `MAILDIR`'s parent is not
   there (its disk not mounted) every mail waits (ERROR 298), so the MDA never
-  files one onto the disk below the mount point. Every failure exits 75:
+  files one onto the disk below the mount point. When `[mailhost] COPY_FROM`
+  and `COPY_TO_FOLDER` are both set (empty by default: off), every `deliver`
+  run (whatever `--account`, test mails included) atomically refreshes
+  `.copy-until` in `COPY_TO_FOLDER` (expiry `now + 3 * TEST_INTERVAL` on line
+  1, then the 16-hex SHA-256 mark of each fetched `[account:*]` with
+  `POP3_HOST` and `LOGIN`; a failure to write `.copy-until` logs one line in
+  `DELIVER_LOG` and never defers). Any mail whose `From` address matches
+  `COPY_FROM` is atomically copied (exact received bytes before stamping or
+  triage, mode 0600, no extra ACLs, synced with `F_FULLFSYNC`, exclusive
+  rename, then `F_FULLFSYNC` on the 0700 folder, created if missing inside an
+  existing parent) under a unique header-independent name ending in the
+  account's 16-hex mark (or `none` for non-fetch/local delivery); any copy or
+  post-rename folder sync failure defers delivery with exit 75 (ERROR 363)
+  before the MDA. Every failure exits 75:
   postfix keeps the mail queued, getmail keeps it on the server, and the
   failure's reason is a `deferred: ...` line in `DELIVER_LOG` -- postfix's queue forgets it once a
   retry delivers the mail.

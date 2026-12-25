@@ -435,6 +435,12 @@ MDA = /opt/homebrew/bin/procmail
 # was put off ('deferred: ...'), each line with the mail's ID -- deliver writes nothing to stderr when it succeeds,
 # or getmail would count the mail as failed and fetch it again
 DELIVER_LOG = {{log}}/{{user}}/my-mail/deliver.log
+# private copy hook for an observer: every mail deliver receives whose From
+# address matches COPY_FROM is atomically copied (0600, exact received bytes
+# before stamping or triage) into COPY_TO_FOLDER (0700, created if missing
+# inside an existing parent); both empty: off
+COPY_FROM =
+COPY_TO_FOLDER =
 # macOS: the job <LAUNCHD_PREFIX>_stamp runs 'mailbox stamp --since last go'
 # every STAMP_INTERVAL, as the archive's job runs (ARCHIVE_JOB_PROGRAM) -- a
 # mail a client saved itself (Sent, Drafts) gets its My-Mail-ID; each mail
@@ -4967,6 +4973,187 @@ def cmd_deliver(c: Config, out: Out, args: list[str]) -> int:
     return 0
 
 
+COPY_UNTIL: Final = ".copy-until"
+
+
+def copy_account_mark(copy_from: str, name: str, login: str, pop3_host: str) -> str:
+    """First 16 hex digits of SHA-256 over COPY_FROM (lowercase address) and a fetch account's name, LOGIN and POP3_HOST."""
+    payload = "\0".join((copy_from.strip().lower(), name, login, pop3_host.strip().lower())).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def copy_fetched_marks(c: Config, copy_from: str) -> dict[str, str]:
+    """Fetch account name -> 16-hex mark for every [account:*] with POP3_HOST and LOGIN in C."""
+    marks: dict[str, str] = {}
+    for s in c.parser.sections():
+        if not s.startswith("account:"):
+            continue
+        host = c.get(s, "POP3_HOST")
+        login = c.get(s, "LOGIN")
+        if host and login:
+            name = s.split(":", 1)[1]
+            marks[name] = copy_account_mark(copy_from, name, login, host)
+    return marks
+
+
+def copy_fsync(fd: int) -> None:
+    """Durable flush to disk: F_FULLFSYNC on macOS, os.fsync elsewhere."""
+    full: int | None = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        fcntl.fcntl(fd, full)
+    else:
+        os.fsync(fd)
+
+
+def copy_sync_dir(folder: Path) -> None:
+    """Open FOLDER without following symlinks and flush it durably (F_FULLFSYNC)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(folder, flags)
+    try:
+        copy_fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def copy_has_acl(path: Path) -> bool:
+    """True if PATH itself (without following symlinks) carries any extended or POSIX ACL."""
+    if sys.platform == "darwin":
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        libc.acl_get_entry.restype = ctypes.c_int
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        libc.acl_free.restype = ctypes.c_int
+        acl = libc.acl_get_link_np(os.fsencode(path), 0x00000100)  # ACL_TYPE_EXTENDED
+        if not acl:
+            return False
+        try:
+            entry = ctypes.c_void_p()
+            return bool(libc.acl_get_entry(acl, 0, ctypes.byref(entry)) == 0)  # ACL_FIRST_ENTRY
+        finally:
+            libc.acl_free(acl)
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            names: list[str] = listxattr(path, follow_symlinks=False)
+            return any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names)
+        except OSError:
+            return False
+    return False
+
+
+def copy_ensure_folder(folder: Path) -> None:
+    """Require FOLDER to be the delivery user's real 0700 directory with no extra ACLs.
+    Creates FOLDER (0700) when missing inside an existing parent; refuses missing parent,
+    symlinks, wrong owner/mode or extra ACLs with Err 363 (EX_TEMPFAIL)."""
+    try:
+        st = os.lstat(folder)
+    except FileNotFoundError:
+        try:
+            os.mkdir(folder, 0o700)
+            os.chmod(folder, 0o700)
+            copy_sync_dir(folder)
+            st = os.lstat(folder)
+        except OSError as e:
+            raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: cannot create ({e.strerror or e})", EX_TEMPFAIL) from e
+    except OSError as e:
+        raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: {e.strerror or e}", EX_TEMPFAIL) from e
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: must be a real directory, not a link or file", EX_TEMPFAIL)
+    if st.st_uid != os.geteuid():
+        raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: owned by uid {st.st_uid}, expected {os.geteuid()}", EX_TEMPFAIL)
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: mode {stat.S_IMODE(st.st_mode):04o}, expected 0700", EX_TEMPFAIL)
+    if copy_has_acl(folder):
+        raise Err("363", f"deliver: COPY_TO_FOLDER {folder}: carries extra ACLs", EX_TEMPFAIL)
+
+
+def copy_matches_from(raw: bytes, target: str) -> bool:
+    """True when any address in RAW's From header(s) matches TARGET (case-insensitive, handles folded headers)."""
+    msg = email.message_from_bytes(header_of(raw))
+    froms = [str(v) for v in msg.get_all("From", [])]
+    return any(addr.strip().lower() == target for _, addr in email.utils.getaddresses(froms) if addr)
+
+
+def copy_write_file(tmp: Path, data: bytes) -> None:
+    """Write DATA to TMP exclusively with mode 0600 and flush durably (F_FULLFSYNC)."""
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(data)
+            fh.flush()
+            copy_fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def copy_write_until(c: Config, account: str, raw: bytes, folder: Path, marks: Mapping[str, str]) -> None:
+    """Atomically write .copy-until (line 1: now + 3*TEST_INTERVAL, then fetched account marks).
+    A failure logs one line to DELIVER_LOG and never defers a mail."""
+    tmp = folder / f".copy-until.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        copy_ensure_folder(folder)
+        until = int(time.time()) + 3 * c.seconds("warn", "TEST_INTERVAL")
+        unique = list(dict.fromkeys(marks.values()))
+        payload = ("\n".join([str(until), *unique]) + "\n").encode("ascii")
+        copy_write_file(tmp, payload)
+        os.replace(tmp, folder / COPY_UNTIL)
+        copy_sync_dir(folder)
+    except (OSError, Err) as e:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        why = e.text if isinstance(e, Err) else (e.strerror or str(e))
+        deliver_log(c, account, mail_id(raw), f"copy_notice: {COPY_UNTIL} not written: {why}")
+
+
+def copy_notice(c: Config, account: str, raw: bytes) -> None:
+    """Give a configured observer a private copy without changing normal filing.
+    Off when either [mailhost] COPY_FROM or COPY_TO_FOLDER is empty. With copying on,
+    every deliver run (test mail included) refreshes .copy-until (log once on failure,
+    never defer). A mail whose From address matches COPY_FROM is atomically copied
+    (exact received RAW bytes before stamping/triage, mode 0600, F_FULLFSYNC file +
+    exclusive rename + F_FULLFSYNC folder) into the 0700 COPY_TO_FOLDER under a unique
+    header-independent name ending in the fetch account's 16-hex mark or 'none'; any
+    deposit or post-rename folder sync failure defers delivery with EX_TEMPFAIL (75)."""
+    want_from = address_of(c.get("mailhost", "COPY_FROM")).lower()
+    raw_folder = c.get("mailhost", "COPY_TO_FOLDER")
+    if not want_from or not raw_folder:
+        return
+    folder = user_path(c, "mailhost", "COPY_TO_FOLDER")
+    marks = copy_fetched_marks(c, want_from)
+    if copy_matches_from(raw, want_from):
+        copy_ensure_folder(folder)
+        mark = marks.get(account, "none")
+        name = f"{time.time_ns()}.{os.getpid()}.{secrets.token_hex(6)}.{mark}"
+        tmp = folder / f".{name}.tmp"
+        dst = folder / name
+        try:
+            copy_write_file(tmp, raw)
+            if copy_has_acl(tmp):
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise Err("363", f"deliver: copy {tmp} carries extra ACLs", EX_TEMPFAIL)
+            os.link(tmp, dst)
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        except Err:
+            raise
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise Err("363", f"deliver: copy_notice to {folder} failed: {e.strerror or e}", EX_TEMPFAIL) from e
+        try:
+            copy_sync_dir(folder)
+        except OSError as e:
+            raise Err("363", f"deliver: copy_notice folder sync {folder} failed: {e.strerror or e}", EX_TEMPFAIL) from e
+    copy_write_until(c, account, raw, folder, marks)
+
+
 def deliver_mail(c: Config, out: Out, raw: bytes, account: str) -> None:
     """RAW stamped as ACCOUNT's, archived, handed to the MDA (a warning: to triage).
     Raises while the mail is not delivered, never after."""
@@ -4974,6 +5161,7 @@ def deliver_mail(c: Config, out: Out, raw: bytes, account: str) -> None:
     if not md.parent.is_dir():  # its disk not mounted: the MDA would file the mail elsewhere, or lose it
         raise Err("298", f"deliver: {md.parent} is not there ([mailhost] MAILDIR {md}: its disk not mounted?) "
                          f"-- the mail waits", EX_TEMPFAIL)
+    copy_notice(c, account, raw)
     data = stamp(raw, account)
     head = data.partition(b"\n\n")[0]
     test = b"\nX-My-Mail-Test:" in b"\n" + head
@@ -17100,6 +17288,197 @@ def t_deliver(w: World, check: Checks) -> None:
     check("deliver: ...the disk back -- delivered", r.returncode == 0 and "Subject: nv" in w.read("mda.out"))
 
 
+COPY_NOTICE_FAIL_TEST: Final = """
+import errno
+import sys
+from pathlib import Path
+
+import my_mail as mm
+
+mode, cfg, account = sys.argv[1], sys.argv[2], sys.argv[3]
+raw = sys.stdin.buffer.read()
+if mode == "sync-fail":
+    def bad_sync(_folder: Path) -> None:
+        raise OSError(errno.EIO, "simulated F_FULLFSYNC failure")
+    mm.copy_sync_dir = bad_sync
+elif mode == "enospc":
+    def bad_write(_tmp: Path, _data: bytes) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+    mm.copy_write_file = bad_write
+c = mm.load_config(cfg)
+try:
+    mm.deliver_mail(c, mm.Out(quiet=True), raw, account)
+except mm.Err as e:
+    print(e.line(), file=sys.stderr)
+    sys.exit(e.rc)
+"""
+
+
+def t_copy_notice(w: World, check: Checks) -> None:
+    """Design 5883eb unit 5: deliver's private observer copy hook ([mailhost] COPY_FROM and COPY_TO_FOLDER)."""
+    t = w.t
+    (t / "arch").mkdir()
+    inbox = t / "obs" / "inbox"
+    mail_a = b"From: Notices <notices@example.test>\nTo: me@site.test\nMessage-ID: <cn1@example.test>\nSubject: alert\n\nbody\n"
+    mail_unrel = b"From: friend@other.test\nTo: me@site.test\nMessage-ID: <cn2@other.test>\nSubject: hi\n\nhello\n"
+    mail_test = b"From: test@site.test\nTo: me@site.test\nMessage-ID: <cnt1@site.test>\nX-My-Mail-Test: tok\nSubject: test\n\n\n"
+    mail_folded = (b"From: Notice Service\r\n"
+                   b" <NOTICES@EXAMPLE.TEST>\r\n"
+                   b"To: me@site.test\r\n"
+                   b"Message-ID: <cn-fold@example.test>\r\n"
+                   b"Subject: folded\r\n"
+                   b" line\r\n"
+                   b"\r\n"
+                   b"exact crlf body\r\n")
+
+    # 1. Disabled by default (both empty), and disabled when only one key is set
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check("copy_notice disabled by default: mail delivered, nothing created",
+          r.returncode == 0 and not inbox.exists() and not (t / "obs").exists())
+    saved = w.conf.read_text()
+    w.add_conf("[mailhost]\nCOPY_FROM = notices@example.test\n")
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check("copy_notice with COPY_TO_FOLDER empty: disabled, nothing created",
+          r.returncode == 0 and not inbox.exists())
+    w.conf.write_text(saved)
+
+    # Configure two fetch accounts (MAIN, ALT) plus one non-fetch account (dovecotonly)
+    base_conf = (saved
+                 + f"\n[warn]\nTEST_INTERVAL = 5m\n"
+                 + f"[mailhost]\nCOPY_FROM = notices@example.test\nCOPY_TO_FOLDER = {inbox}\n"
+                 + "[account:MAIN]\nLOGIN = alice@mbox.test\nPOP3_HOST = pop3.mbox.test\n"
+                 + "[account:ALT]\nLOGIN = bob@other.test\nPOP3_HOST = pop3.other.test\n"
+                 + "[account:dovecotonly]\nLOGIN = ro\nDOVECOT = yes\n")
+    w.conf.write_text(base_conf)
+
+    # 2. Missing parent defers matching mail (75) and logs once without deferring unrelated/test mail
+    mda_before = w.read("mda.out")
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check(f"copy_notice missing parent on matching mail: deferred 75 (ERROR 363), MDA not called [{r.returncode} {r.stderr!r}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 363" in r.stderr and not inbox.exists()
+          and w.read("mda.out") == mda_before and "deferred: ERROR 363" in w.read("dl/deliver.log"))
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_unrel)
+    check(f"copy_notice missing parent on unrelated mail: logs .copy-until failure once, never defers [{r.returncode}]",
+          r.returncode == 0 and not r.stderr and "Subject: hi" in w.read("mda.out")
+          and ".copy-until not written" in w.read("dl/deliver.log"))
+
+    # 3. Missing COPY_TO_FOLDER inside existing parent: created 0700, 0600 copies, distinct 16-hex marks across two accounts
+    (t / "obs").mkdir(mode=0o700)
+    mark_main = copy_account_mark("notices@example.test", "MAIN", "alice@mbox.test", "pop3.mbox.test")
+    mark_alt = copy_account_mark("notices@example.test", "ALT", "bob@other.test", "pop3.other.test")
+    check("copy_account_mark: 16-hex distinct marks for two accounts",
+          len(mark_main) == 16 and len(mark_alt) == 16 and mark_main != mark_alt
+          and re.fullmatch(r"[0-9a-f]{16}", mark_main) is not None
+          and re.fullmatch(r"[0-9a-f]{16}", mark_alt) is not None)
+
+    r1 = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    r2 = w.run("deliver", "--account", "ALT", stdin=mail_a)
+    r3 = w.run("deliver", "--account", "local", stdin=mail_a)
+    copies = sorted(p for p in inbox.iterdir() if not p.name.startswith("."))
+    suffixes = sorted(p.name.rsplit(".", 1)[-1] for p in copies)
+    modes = {stat.S_IMODE(p.stat().st_mode) for p in copies}
+    check(f"copy_notice across two accounts + local: folder created 0700, 3 distinct 0600 copies with marks + none, "
+          f"exact unstamped bytes, no extra ACLs [{r1.returncode} {r2.returncode} {r3.returncode} {suffixes} {modes}]",
+          r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0
+          and stat.S_IMODE(os.lstat(inbox).st_mode) == 0o700 and not copy_has_acl(inbox)
+          and len(copies) == 3 and suffixes == sorted([mark_main, mark_alt, "none"])
+          and modes == {0o600} and all(not copy_has_acl(p) for p in copies)
+          and all(p.read_bytes() == mail_a and b"My-Mail-ID:" not in p.read_bytes() for p in copies)
+          and "My-Mail-Account: MAIN" in w.read("mda.out") and "My-Mail-Account: ALT" in w.read("mda.out"))
+
+    # 4. Folded headers + CRLF preserved byte-for-byte; unrelated mail does not copy
+    before_names = {p.name for p in copies}
+    rf = w.run("deliver", "--account", "MAIN", stdin=mail_folded)
+    ru = w.run("deliver", "--account", "MAIN", stdin=mail_unrel)
+    after = [p for p in inbox.iterdir() if not p.name.startswith(".") and p.name not in before_names]
+    check(f"copy_notice folded CRLF headers copied byte-for-byte, unrelated mail skipped [{rf.returncode} {ru.returncode} {len(after)}]",
+          rf.returncode == 0 and ru.returncode == 0 and len(after) == 1
+          and after[0].read_bytes() == mail_folded and after[0].name.endswith(f".{mark_main}"))
+
+    # 5. .copy-until renewed by test mail and updated on account remove/add
+    t0 = int(time.time())
+    rt = w.run("deliver", "--account", "local", stdin=mail_test)
+    t1 = int(time.time())
+    ulines = (inbox / COPY_UNTIL).read_text().splitlines()
+    check(f"copy_notice .copy-until renewed by test mail with now+3*TEST_INTERVAL and fetched marks [{ulines}]",
+          rt.returncode == 0 and len(ulines) == 3 and ulines[0].isdigit()
+          and t0 + 900 <= int(ulines[0]) <= t1 + 900 and ulines[1:] == [mark_main, mark_alt]
+          and stat.S_IMODE((inbox / COPY_UNTIL).stat().st_mode) == 0o600)
+    # Remove ALT from fetched accounts -> mark disappears on next test mail
+    w.conf.write_text(base_conf.replace("POP3_HOST = pop3.other.test", "POP3_HOST ="))
+    rt = w.run("deliver", "--account", "local", stdin=mail_test)
+    ulines_removed = (inbox / COPY_UNTIL).read_text().splitlines()
+    check(f"copy_notice .copy-until drops removed fetch account mark on test mail [{ulines_removed}]",
+          rt.returncode == 0 and ulines_removed[1:] == [mark_main])
+    # Restore ALT -> mark returns
+    w.conf.write_text(base_conf)
+    rt = w.run("deliver", "--account", "local", stdin=mail_test)
+    ulines_back = (inbox / COPY_UNTIL).read_text().splitlines()
+    check(f"copy_notice .copy-until restores re-added fetch account mark on test mail [{ulines_back}]",
+          rt.returncode == 0 and ulines_back[1:] == [mark_main, mark_alt])
+
+    # 6. .copy-until write failure logs once, never defers (matching mail and test mail both rc 0)
+    (inbox / COPY_UNTIL).unlink()
+    (inbox / COPY_UNTIL).mkdir(mode=0o700)
+    log_before = w.read("dl/deliver.log").count(".copy-until not written")
+    rt = w.run("deliver", "--account", "local", stdin=mail_test)
+    rm = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    log_after = w.read("dl/deliver.log").count(".copy-until not written")
+    check(f"copy_notice .copy-until unwritable: logs once per run, never defers [{rt.returncode} {rm.returncode} +{log_after - log_before}]",
+          rt.returncode == 0 and rm.returncode == 0 and not rt.stderr and not rm.stderr
+          and log_after - log_before == 2)
+    (inbox / COPY_UNTIL).rmdir()
+
+    # 7. Bad folder mode, symlink, and extra ACL refused (defer 75)
+    inbox.chmod(0o755)
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check(f"copy_notice wrong folder mode 0755: deferred 75 [{r.returncode} {r.stderr!r}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 363" in r.stderr and b"0755" in r.stderr)
+    inbox.chmod(0o700)
+    link_dir = t / "obs" / "inbox-link"
+    link_dir.symlink_to(inbox)
+    w.conf.write_text(base_conf.replace(f"COPY_TO_FOLDER = {inbox}", f"COPY_TO_FOLDER = {link_dir}"))
+    r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check(f"copy_notice symlink COPY_TO_FOLDER: deferred 75 [{r.returncode} {r.stderr!r}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 363" in r.stderr and b"real directory" in r.stderr)
+    w.conf.write_text(base_conf)
+    if sys.platform == "darwin":
+        aclr = subprocess.run(["chmod", "+a", "everyone deny delete", str(inbox)], capture_output=True, check=False)
+        if aclr.returncode == 0:
+            try:
+                r = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+                check(f"copy_notice folder with extra ACL: deferred 75 [{r.returncode} {r.stderr!r}]",
+                      r.returncode == EX_TEMPFAIL and b"ERROR 363" in r.stderr and b"extra ACLs" in r.stderr)
+            finally:
+                subprocess.run(["chmod", "-N", str(inbox)], capture_output=True, check=False)
+
+    # 8. Post-rename F_FULLFSYNC failure defers 75 (copy kept, MDA not called); retry succeeds
+    before_names = {p.name for p in inbox.iterdir() if not p.name.startswith(".")}
+    mda_before = w.read("mda.out")
+    pr = subprocess.run([sys.executable, "-c", COPY_NOTICE_FAIL_TEST, "sync-fail", str(w.conf), "MAIN"],
+                        cwd=Path(__file__).resolve().parent, input=mail_a, capture_output=True, check=False, timeout=15)
+    after_sync = [p for p in inbox.iterdir() if not p.name.startswith(".") and p.name not in before_names]
+    check(f"copy_notice post-rename F_FULLFSYNC failure: deferred 75, copy left in inbox, MDA not called "
+          f"[{pr.returncode} {pr.stderr!r} {len(after_sync)}]",
+          pr.returncode == EX_TEMPFAIL and b"ERROR 363" in pr.stderr and len(after_sync) == 1
+          and after_sync[0].read_bytes() == mail_a and w.read("mda.out") == mda_before)
+    # Retry with sync working delivers cleanly
+    rr = w.run("deliver", "--account", "MAIN", stdin=mail_a)
+    check(f"copy_notice retry after sync failure: delivers rc 0 [{rr.returncode}]",
+          rr.returncode == 0 and len(w.read("mda.out")) > len(mda_before))
+
+    # 9. Full disk (ENOSPC) during copy write defers 75, leaves no temp/partial files, MDA not called
+    before_all = {p.name for p in inbox.iterdir()}
+    mda_before = w.read("mda.out")
+    pr = subprocess.run([sys.executable, "-c", COPY_NOTICE_FAIL_TEST, "enospc", str(w.conf), "MAIN"],
+                        cwd=Path(__file__).resolve().parent, input=mail_a, capture_output=True, check=False, timeout=15)
+    after_all = {p.name for p in inbox.iterdir()}
+    check(f"copy_notice full disk (ENOSPC): deferred 75, no temp or partial file left, MDA not called "
+          f"[{pr.returncode} {pr.stderr!r} {after_all - before_all}]",
+          pr.returncode == EX_TEMPFAIL and b"ERROR 363" in pr.stderr and after_all == before_all
+          and w.read("mda.out") == mda_before)
+
+
 def warning(host: str, subject: str, proven: bool = True, queued: str = "", extra: str = "") -> bytes:
     """A warning as getmail receives it from mailbox.org, after the relay."""
     ar = f"Authentication-Results: {'mx.test' if proven else 'evil.test'}; dkim=pass header.d=site.test\n"
@@ -28555,7 +28934,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
 
 
 TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
-                "probe", "test_mail", "local", "deliver", "identity", "dns", "dns_return", "dns_later", "install",
+                "probe", "test_mail", "local", "deliver", "copy_notice", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
