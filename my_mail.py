@@ -3146,20 +3146,28 @@ def jobs_err_files(c: Config, users: Sequence[str]) -> dict[str, Path]:
 
 
 # what my-mail says is wrong: Out.warn, entry()'s ERROR, a crash before main --
-# never the table `-Q watch` prints, whose rows judge themselves
+# never the table `-Q watch` prints, whose rows judge themselves, nor transient
+# relay unreachability kept in the queue (rc 255 / 124), which relay and queue judge
 JOB_TROUBLE: Final = re.compile(rf"^(?:{re.escape(SCRIPT_NAME)}: WARNING: |ERROR \d{{3}} |Traceback )")
+JOB_TROUBLE_IGNORE: Final = re.compile(
+    rf"^{re.escape(SCRIPT_NAME)}: WARNING: "
+    r"(?:relay \S+ not reachable \[rc 255\]|no answer from \S+ in time \[rc 124\]) -- kept in the queue\b"
+)
 
 
 def jobs_err_part(x: Look, old: dict[str, str], mem: dict[str, str]) -> tuple[Level, str] | None:
     """The WARNING, ERROR and Traceback lines the jobs' stderr files
-    (jobs_err_files) gained since the last watch: WARN, their count and the
-    last one with its file. Each file's offset is kept in MEM (taken from OLD)."""
+    (jobs_err_files) gained since the last watch, except transient
+    relay-unreachable lines kept in the queue (which relay and queue judge):
+    WARN, their count and the last one with its file. Each file's offset is
+    kept in MEM (taken from OLD)."""
     found: list[tuple[str, Path]] = []
     for path in jobs_err_files(x.c, job_users(x.c)).values():
         key = f"stderr {path}"
         if key in old:
             mem[key] = old[key]
-        found += [(ln, path) for ln in new_lines(mem, key, path) if JOB_TROUBLE.match(ln)]
+        found += [(ln, path) for ln in new_lines(mem, key, path)
+                  if JOB_TROUBLE.match(ln) and not JOB_TROUBLE_IGNORE.match(ln)]
     if not found:
         return None
     last, path = found[-1]
@@ -17856,6 +17864,21 @@ def t_jobs_err_cpu_budget(w: World, check: Checks) -> None:
     p3 = look()
     check(f"jobs: nothing new on the jobs' stderr -- ok again, the offset kept through the row's memory [{p3.text}]",
           p3.level == "ok" and "stderr" not in p3.text)
+    with open(err if err else os.devnull, "ab") as fh:
+        fh.write(f"{SCRIPT_NAME}: WARNING: relay vps not reachable [rc 255] -- kept in the queue, "
+                 f"'{SCRIPT_NAME} flush' sends it later\n".encode())
+        fh.write(f"{SCRIPT_NAME}: WARNING: no answer from vps in time [rc 124] -- kept in the queue, "
+                 f"'{SCRIPT_NAME} flush' sends it later\n".encode())
+    p4 = look()
+    check(f"jobs: transient relay-unreachable lines (rc 255 / 124) kept in the queue -- ok, relay/queue judge them "
+          f"[{p4.level}] [{p4.text}]",
+          p4.level == "ok" and "stderr" not in p4.text)
+    with open(err if err else os.devnull, "ab") as fh:
+        fh.write(f"{SCRIPT_NAME}: WARNING: vps has no handler for slot mail yet [rc 127] -- kept in the queue, "
+                 f"'{SCRIPT_NAME} flush' sends it later\n".encode())
+    p5 = look()
+    check(f"jobs: non-transient relay refusal (rc 127) on jobs' stderr -- still WARN [{p5.level}] [{p5.text}]",
+          p5.level == "WARN" and "1 WARNING/ERROR line(s)" in p5.text and "no handler" in p5.text)
 
 
 def slot_world(w: World) -> Path:
