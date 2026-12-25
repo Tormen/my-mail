@@ -1409,6 +1409,37 @@ class Queue:
         if not down and not ceiling:
             self._summaries(send)
 
+    def send_now(self, subject: str, body: bytes, send: Send, to: str = "", frm: str = "") -> str | None:
+        """Send one warning through SEND right now without touching the queue:
+        None when sent, else why it was not sent. Still honours the flood
+        guard; when SEND fails, neither the queue nor the flood state changes."""
+        n = int(time.time())
+        pat, iv = self.flood_rule(subject)
+        sf = self.fkey(pat)
+        st = self.fread(sf)
+        note = ""
+        if iv > 0 and st.last > 0 and n - st.last < iv:
+            self.f.mkdir(parents=True, exist_ok=True)
+            first = hm() if st.count == 0 else st.first
+            self.fwrite(sf, FloodState(st.last, st.count + 1, first, iv, subject))
+            with sf.with_name(sf.name + ".subjects").open("a") as fh:
+                fh.write(subject + "\n")
+            self.out.det(f"held back by the flood guard ('{pat}', {iv}s): {subject}")
+            return "held back by the flood guard (not queued)"
+        if st.count > 0:
+            note = f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}"
+        head = [f"{h}: {v}" for h, v in (("To", to), ("From", frm)) if v]
+        head.append(f"Subject: {subject}")
+        pre = f"{note}\n\n" if note else ""
+        data = ("\n".join(head) + "\n\n" + pre).encode() + body
+        if send(data) == 0:
+            self.f.mkdir(parents=True, exist_ok=True)
+            self.fwrite(sf, FloodState(n, 0, "-", iv, subject))
+            sf.with_name(sf.name + ".subjects").unlink(missing_ok=True)
+            self.out.det(f"sent: {subject}")
+            return None
+        return "not queued"
+
     def _flush_smtp(self, m: Queued, down: set[str]) -> None:
         """One queued SMTP mail, sent as its account: not while its server
         failed earlier in this run (DOWN), nor past [send] MAX_PER_HOUR; as
@@ -1586,14 +1617,15 @@ def read_test_state(c: Config) -> TestState:
     return TestState(int(parts[0]), parts[1], parts[2].strip() if len(parts) > 2 else "")
 
 
-def local_send(c: Config, out: Out, data: bytes) -> int:
+def local_send(c: Config, out: Out, data: bytes, queued: bool = True) -> int:
     """A warning handed to the LOCAL sendmail, formatted as the relay would."""
     f = relay_format(c, hostname_short(), data)
     cmd = [c.get("warn", "LOCAL_SENDMAIL"), "-i", "-f", f.frm, "--", f.to]
     out.dbg(" ".join(cmd))
     r = subprocess.run(cmd, input=f.mail, capture_output=True, check=False)
     if r.returncode != 0:
-        Out.warn(f"local sendmail failed [rc {r.returncode}] for '{f.subject}' -- kept in the queue")
+        tail = "kept in the queue" if queued else "not queued"
+        Out.warn(f"local sendmail failed [rc {r.returncode}] for '{f.subject}' -- {tail}")
         return 1
     return 0
 
@@ -1609,29 +1641,29 @@ def relay_refusal(c: Config, rc: int, err: bytes) -> str:
             EX_NOSTART: last}.get(rc, f"the relay did not take it: {last}")
 
 
-def sender(c: Config, out: Out, local_ok: bool = True) -> tuple[Send, str]:
+def sender(c: Config, out: Out, local_ok: bool = True, queued: bool = True) -> tuple[Send, str]:
     """The way out for this host's queue: local on a mailbox host whose local
     path is proven (a mail marked X-My-Warn-Via: relay excepted), else the
     relay -- through the relay transport, or on the relay its own accept.
     With no relay (no_relay) every mail is local on such a host -- there is no
     relay to prefer -- and any other host has no way out (EX_NOSTART: the
-    mail stays queued). -> (send, way)."""
+    mail stays queued unless QUEUED is False). -> (send, way)."""
+    later = f"kept in the queue, '{SCRIPT_NAME} flush' sends it later" if queued else "not queued"
+    ceiling = f"kept in the queue, '{SCRIPT_NAME} flush' sends it as the hour frees up" if queued else "not queued"
+
     def local(data: bytes) -> int:
-        return local_send(c, out, data)
+        return local_send(c, out, data, queued=queued)
 
     def no_way(data: bytes) -> int:
-        Out.warn(f"no way out: {NO_RELAY} and this host's postfix is not proven [rc {EX_NOSTART}] -- kept in the "
-                 f"queue, '{SCRIPT_NAME} flush' sends it later")
+        Out.warn(f"no way out: {NO_RELAY} and this host's postfix is not proven [rc {EX_NOSTART}] -- {later}")
         return EX_NOSTART
 
     def via_relay(data: bytes) -> int:
         r = relay_cmd(c, out, [], data)
         if r.returncode == EX_TEMPFAIL:
-            Out.warn(f"the relay holds this host's mail: over its ceiling [rc {r.returncode}] -- kept in the queue, "
-                     f"'{SCRIPT_NAME} flush' sends it as the hour frees up")
+            Out.warn(f"the relay holds this host's mail: over its ceiling [rc {r.returncode}] -- {ceiling}")
         elif r.returncode != 0:
-            Out.warn(f"{relay_refusal(c, r.returncode, r.stderr)} [rc {r.returncode}] -- kept in the queue, "
-                     f"'{SCRIPT_NAME} flush' sends it later")
+            Out.warn(f"{relay_refusal(c, r.returncode, r.stderr)} [rc {r.returncode}] -- {later}")
         return r.returncode
 
     if on_relay(c):
@@ -1666,9 +1698,12 @@ def cmd_warn(c: Config, out: Out, args: list[str]) -> int:
     """A warning: queued, then sent at once if the path takes it. Exit 0
     either way -- for a warning, queued is delivered later, never lost --
     except with --must-send (a caller's --test-mail): exit 75 when it could
-    only be queued; the mail stays queued and goes later all the same."""
+    only be queued; the mail stays queued and goes later all the same. With
+    --no-queue: send now or not at all -- exit 0 when sent, else exit 75 and
+    the queue is untouched."""
     must = "--must-send" in args
-    args = [a for a in args if a != "--must-send"]
+    no_queue = "--no-queue" in args
+    args = [a for a in args if a not in ("--must-send", "--no-queue")]
     q = Queue(c, out)
     raw = read_stdin()
     if args[:1] == ["-t"]:
@@ -1677,11 +1712,19 @@ def cmd_warn(c: Config, out: Out, args: list[str]) -> int:
         if not subj:
             raise Err("010", "warn -t: no Subject: header in the mail on stdin")
         body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
-        q.enqueue(subj, body, False, str(msg.get("To", "") or ""), str(msg.get("From", "") or ""))
+        to, frm = str(msg.get("To", "") or ""), str(msg.get("From", "") or "")
     else:
         if not args:
             raise Err("011", f"warn needs a subject: {SCRIPT_NAME} warn <SUBJECT> < body")
-        q.enqueue(" ".join(args), raw, False)
+        subj, body, to, frm = " ".join(args), raw, "", ""
+    if no_queue:
+        send, way = sender(c, out, queued=False)
+        why = q.send_now(subj, body, send, to, frm)
+        if why is None:
+            out.msg(f"sent {way}")
+            return 0
+        raise Err("359", f"warn --no-queue: not sent -- {why}", EX_TEMPFAIL)
+    q.enqueue(subj, body, False, to, frm)
     return warning_out(c, out, q, must)
 
 
@@ -15685,7 +15728,7 @@ _my-mail() {
     verb) _describe -t verbs 'my-mail verb' verbs -- macros ;;
     args)
       case $words[1] in
-        warn) _arguments '-t[a whole mail on stdin]' '--must-send[exit 75 when only queued]' '1::subject:' ;;
+        warn) _arguments '-t[a whole mail on stdin]' '--must-send[exit 75 when only queued]' '--no-queue[send now or exit 75 without queueing]' '1::subject:' ;;
         send) _arguments '--from[the sender]:address:' '*--to[a recipient]:address:' '*--cc[a Cc]:address:' \
           '*--bcc[a Bcc]:address:' '*--attach[attach a file]:file:_files' '*::subject, body:' ;;
         deliver) _arguments '--account[the account it came from]:account:' ;;
@@ -16025,6 +16068,42 @@ def t_warn_must_send(w: World, check: Checks) -> None:
     r = w.run("warn", "--must-send", "-t", stdin=b"Subject: whole\n\nbody\n")
     check(f"warn --must-send -t: a whole mail, sent -> exit 0 [rc {r.returncode}]",
           r.returncode == 0 and "Subject: whole" in w.read("sink"))
+
+
+def t_warn_no_queue(w: World, check: Checks) -> None:
+    r = w.run("warn", "--no-queue", "now one", stdin=b"x\n")
+    check(f"warn --no-queue: relay reachable -> sent, exit 0, queue empty [rc {r.returncode}]",
+          r.returncode == 0 and b" >>> sent via vps" in r.stdout and not w.queued()
+          and "Subject: now one" in w.read("sink"))
+    r = w.run("warn", "--no-queue", "now one again", stdin=b"x\n")
+    check(f"warn --no-queue: held back by the flood guard -> exit 75, queue empty [rc {r.returncode}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 359" in r.stderr and b"flood guard" in r.stderr and not w.queued())
+    w.add_conf("[warn]\nFLOOD_LIMITS = * 0\n")
+    (w.t / "down").touch()
+    # one unrelated mail already waiting in the queue before --no-queue runs
+    w.run("-Q", "warn", "earlier queued", stdin=b"e\n")
+    before = {p.name: p.read_bytes() for p in w.queued()}
+    r = w.run("warn", "--no-queue", "offline fetch failed", stdin=b"Could not resolve hostname\n")
+    after = {p.name: p.read_bytes() for p in w.queued()}
+    check(f"warn --no-queue: relay unreachable -> exit 75, ERROR 359, says not queued (never kept in the queue) "
+          f"[rc {r.returncode}] [{r.stderr.decode().strip()}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 359" in r.stderr and b"not reachable" in r.stderr
+          and b"not queued" in r.stderr and b"kept in the queue" not in r.stderr)
+    check("warn --no-queue: relay unreachable -> queue completely unchanged (same files and bytes)",
+          after == before and len(after) == 1)
+    (w.t / "down").unlink()
+    w.run("-Q", "flush")
+    sink = w.read("sink")
+    check("warn --no-queue: later flush sends only the earlier queued mail, never the --no-queue one",
+          "Subject: earlier queued" in sink and "Subject: offline fetch failed" not in sink)
+    r = w.run("warn", "--no-queue", "-t", stdin=b"Subject: whole now\n\nbody\n")
+    check(f"warn --no-queue -t: whole mail, sent -> exit 0 [rc {r.returncode}]",
+          r.returncode == 0 and "Subject: whole now" in w.read("sink") and not w.queued())
+    w.add_conf("[warn]\nREMOTE_ACCESS =\n")
+    r = w.run("warn", "--no-queue", "no relay now", stdin=b"z\n")
+    check(f"warn --no-queue with no relay -> exit 75, queue empty, says not queued [rc {r.returncode}]",
+          r.returncode == EX_TEMPFAIL and b"ERROR 359" in r.stderr and b"not queued" in r.stderr
+          and b"kept in the queue" not in r.stderr and not w.queued())
 
 
 def t_queue(w: World, check: Checks) -> None:
@@ -21781,7 +21860,7 @@ def t_find_and(w: World, check: Checks) -> None:
     r = w.run("find", "--subject:invoice", "--body:paid", "--in", str(md))
     o = r.stdout.decode()
     check(f"find: two filters are AND-ed -- only the mail matching both [{o!r}]",
-          r.returncode == 0 and ids_in(o) == [ib] and o.startswith("ID ") and f"{ib}:{md}  " in o)
+          r.returncode == 0 and ids_in(o) == [ib] and o.startswith("ID ") and f"{ib}:{tilde(md)}  " in o)
     r = w.run("find", "--subject:invoice", "--subject:october", "--in", str(md))
     check(f"find: a filter given twice -- both must match [{ids_in(r.stdout.decode())}]",
           ids_in(r.stdout.decode()) == [ia])
@@ -21790,7 +21869,7 @@ def t_find_and(w: World, check: Checks) -> None:
           f"[{ids_in(r.stdout.decode())}]", sorted(ids_in(r.stdout.decode())) == sorted([ib, ic]))
     r = w.run("find", "--subject:invoice", "--body:nothing-like-this", "--in", str(md))
     check(f"find: nothing matches -- exit 1, no header row, the summary with its raw value [{r.stdout.decode()!r}]",
-          r.returncode == 1 and r.stdout.decode() == f"0 mails [read 3 mails in {md}, 0 unreadable]\n")
+          r.returncode == 1 and r.stdout.decode() == f"0 mails [read 3 mails in {tilde(md)}, 0 unreadable]\n")
     r = w.run("-Q", "find", "invoice", "--in", str(md))
     check("find -Q: nothing on stdout, the exit says found", r.returncode == 0 and not r.stdout)
     r = w.run("find", "invoice", "paid", "--in", str(md))
@@ -22035,10 +22114,11 @@ def t_find_in(w: World, check: Checks) -> None:
     r = w.run("find", "--subject:s ", "--in", str(pm), "--in", str(mb))
     o = r.stdout.decode()
     ip, i1 = mail_id(p), mail_id(raw_mail("s m1"))
+    tm, tb = tilde(pm), tilde(mb)
     check(f"find --in a maildir and an mbox: each mail keyed <ID>:<MAILBOX> as typed, its folder named, one summary "
-          f"part per mailbox [{o!r}]", r.returncode == 0 and f"\n{ip}:{pm}  " in o and f"\n{i1}:{mb}  " in o
+          f"part per mailbox [{o!r}]", r.returncode == 0 and f"\n{ip}:{tm}  " in o and f"\n{i1}:{tb}  " in o
           and re.search(rf"(?m)  INBOX$", o) is not None and re.search(rf"(?m)  {re.escape(str(mb))}$", o) is not None
-          and o.endswith(f"3 mails [read 1 mails in {pm}, 0 unreadable; read 2 mails in {mb}, 0 unreadable]\n"))
+          and o.endswith(f"3 mails [read 1 mails in {tm}, 0 unreadable; read 2 mails in {tb}, 0 unreadable]\n"))
     o = w.run("-V", "find", "--subject:s m1", "--in", str(mb)).stdout.decode()
     check(f"find -V on an mbox: where the mail is in it [{o!r}]", f"    > {mb}, mail 1\n" in o)
     if os.geteuid() != 0:
@@ -22047,7 +22127,7 @@ def t_find_in(w: World, check: Checks) -> None:
         r = w.run("find", "--subject:s", "--in", str(pm))
         u.chmod(0o600)
         check(f"find --in: a mail file that cannot be read is counted, the rest searched [{r.stdout.decode()!r}]",
-              r.returncode == 0 and r.stdout.decode().endswith(f"1 mail [read 1 mails in {pm}, 1 unreadable]\n"))
+              r.returncode == 0 and r.stdout.decode().endswith(f"1 mail [read 1 mails in {tm}, 1 unreadable]\n"))
     r = w.run("find", "x", "--in", str(t / "nothing"))
     check("find --in a path that is no mailbox -- exit 2", r.returncode == 2 and b"no such mailbox" in r.stderr)
     home = {"HOME": str(t)}
@@ -22155,14 +22235,15 @@ def t_find_doveadm(w: World, check: Checks) -> None:
     r = w.run("find", "invoice")
     check(f"find before DOVEADM's config exists -- exit 2, it says so and points at --in [{r.stderr.decode().strip()}]",
           r.returncode == 2 and b"ERROR 086" in r.stderr and f"{t}/missing.conf is not there yet".encode() in r.stderr
-          and f"meanwhile: --in {t}/md".encode() in r.stderr and b"install" not in r.stderr)
+          and f"meanwhile: --in {tilde(t / 'md')}".encode() in r.stderr and b"install" not in r.stderr)
     w.add_conf(f"[find]\nDOVEADM = {t}/doveadm -c {t}/dove.conf")
     (t / "dove-refuse").write_text("")
     r = w.run("find", "invoice")
     (t / "dove-refuse").unlink()
     check(f"find when doveadm refuses -- exit 2, its rc and its last line [{r.stderr.decode().strip()}]",
           r.returncode == 2 and b"ERROR 088" in r.stderr and b"doveadm refused [rc 89]: doveadm(me): Fatal: Error in "
-          b"configuration file: ssl_ca: Can't open file" in r.stderr and f"-- meanwhile: --in {t}/md".encode() in r.stderr
+          b"configuration file: ssl_ca: Can't open file" in r.stderr
+          and f"-- meanwhile: --in {tilde(t / 'md')}".encode() in r.stderr
           and b"needs a config" not in r.stderr
           and b"install" not in r.stderr)
     r = w.run("show", "3fa9c2e81b04:archive")
@@ -22308,16 +22389,17 @@ def t_show(w: World, check: Checks) -> None:
     md_put(md, "2.h", hm)
     r = w.run("show", f"3fa9:{md}")
     e = r.stderr.decode()
+    tm = tilde(md)
     check(f"show: a prefix two mails share -- exit 2, the candidates listed, never a guess; the copies of one mail "
           f"are one candidate [{e.strip()}]", r.returncode == 2 and f"ERROR 062 [2]: my-mail: '3fa9' is 2 mails -- give "
-          "more of the ID:" in e and f"   > 3fa9c2e81b04:{md}  " in e and "(INBOX, Other)" in e and "(Mine.ich)" in e)
+          "more of the ID:" in e and f"   > 3fa9c2e81b04:{tm}  " in e and "(INBOX, Other)" in e and "(Mine.ich)" in e)
     r = w.run("show", f"3FA9C2E:{md}")
     o = r.stdout.decode()
     check(f"show: the five headers, the text, the attachments with the save to run; copies named once [{o!r}]",
-          r.returncode == 0 and o.startswith(f"ID:      3fa9c2e81b04:{md}  (INBOX, Other)\nFrom:    a@x.test\n"
+          r.returncode == 0 and o.startswith(f"ID:      3fa9c2e81b04:{tm}  (INBOX, Other)\nFrom:    a@x.test\n"
                                              "To:      me@site.test\nCc:      c@x.test\nDate:    ")
           and "  (Mon, 02 Nov 2026 10:00:00 +0100)\nSubject: invoice\n\nDear customer\n\n" in o
-          and o.endswith(f"attachments: r.pdf (12B)  -- my-mail save 3fa9c2e81b04:{md}\n") and "    > " not in o)
+          and o.endswith(f"attachments: r.pdf (12B)  -- my-mail save 3fa9c2e81b04:{tm}\n") and "    > " not in o)
     o = w.run("-V", "show", f"3fa9c27:{md}").stdout.decode()
     check(f"show -V: every header and the mail's file added [{o!r}]", f"    > file: {md}/.Mine.ich/cur/1.x2:2,\n" in o
           and "    > My-Mail-ID: 3fa9c2771100\n" in o and "\nCc:" not in o)
@@ -22327,14 +22409,14 @@ def t_show(w: World, check: Checks) -> None:
     check("show: no such ID -- exit 2", r.returncode == 2 and b"ERROR 061" in r.stderr and b"no mail abcdef in " in r.stderr)
     o = w.run("show", "3FA9C2E", "--in", str(md)).stdout.decode()
     check(f"show --in: the save it names is the mail's whole key, so it runs in any scope [{o[-80:]!r}]",
-          o.startswith(f"ID:      3fa9c2e81b04:{md}  (INBOX, Other)\n")
-          and o.endswith(f"  -- my-mail save 3fa9c2e81b04:{md}\n"))
+          o.startswith(f"ID:      3fa9c2e81b04:{tm}  (INBOX, Other)\n")
+          and o.endswith(f"  -- my-mail save 3fa9c2e81b04:{tm}\n"))
     o = w.run("show", "3fa9", "--in", str(md), "--folder:other").stdout.decode()
     check(f"show --folder:X narrows the candidates: the prefix two mails share is one there [{o[-80:]!r}]",
-          o.startswith(f"ID:      3fa9c2e81b04:{md}  (Other)\n") and o.endswith(f"  -- my-mail save 3fa9c2e81b04:{md}\n"))
+          o.startswith(f"ID:      3fa9c2e81b04:{tm}  (Other)\n") and o.endswith(f"  -- my-mail save 3fa9c2e81b04:{tm}\n"))
     o = w.run("show", "3fa9", "--in", str(md), "--folder:ich", "-R").stdout.decode()
     check(f"show --folder:X -R: that folder and its subfolders [{o[:40]!r}]",
-          o.startswith(f"ID:      3fa9c2771100:{md}  (Mine.ich)\n"))
+          o.startswith(f"ID:      3fa9c2771100:{tm}  (Mine.ich)\n"))
     d4 = raw_mail("stamped twin", extra="My-Mail-ID: 3fa9c2771100\n")
     d2 = raw_mail("unstamped", mid="unstamped-one")
     dove_world(w, [("INBOX", BS_TEXT, raw_mail("stamped", extra="My-Mail-ID: 3fa9c2e81b04\n")),
@@ -28011,7 +28093,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
           r.returncode == 1 and b"ERROR 319" in r.stderr)
 
 
-TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
+TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
                 "probe", "test_mail", "local", "deliver", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
@@ -28343,6 +28425,8 @@ Everyday:
   warn -t            read a whole mail from stdin (Subject:, To:, From:, body)
   warn --must-send ...   the same, but exit 75 when it could only be queued
                       (it still goes later) -- for a caller's --test-mail
+  warn --no-queue ... send now or not at all: exit 0 sent, exit 75 and nothing
+                      queued when it cannot go out now
   send [<MAIL OPTIONS>] <SUBJECT> [<BODY>]
   send [<MAIL OPTIONS>] <TO> <SUBJECT> <BODY>
   send [<MAIL OPTIONS>] <FROM> <TO> <SUBJECT> <BODY>

@@ -24,7 +24,7 @@ server with a public address), `laptop` and `desktop` only send warnings.
   host's dovecot and of mailbox.org, each a record committed in
   a git work tree (SIEVE).
 - **Warnings** (`warn`, `warn -t`, `warn --must-send` (exit 75 when it could only be queued -- for a
-  caller's `--test-mail`), `flush`, `heartbeat`, `status`, `probe`,
+  caller's `--test-mail`), `warn --no-queue` (send now or exit 75 without queueing), `flush`, `heartbeat`, `status`, `probe`,
   `watch`; on the relay `accept`) -- to the relay
   through the relay transport (`[warn] REMOTE_ACCESS run mail`, its profile
   `REMOTE`; CONTRACTS; no ssh of my-mail's own reaches it), queued while it
