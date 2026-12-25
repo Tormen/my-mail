@@ -1049,10 +1049,14 @@ When one file cannot be saved, the ones saved before it are named
 
 `show` and `save` take an ID of 4 hex or more, `<ID>:<MAILBOX>` (the same
 as `<ID> --in <MAILBOX>`), and `--folder:X [-R]` to narrow. In your mailbox
-and in `archive`, the ID is looked up in the word+ID index (`maildir-words.sqlite`
-/ `archive-words.sqlite`) by its indexed `mid` column (covering stamped,
-`Message-ID`-hashed and headerless mails in one range lookup). A prefix shared
-by several mails is answered with the list of candidates.
+and in `archive`, the ID is looked up in the `0600` word+ID index
+(`maildir-words.sqlite` / `archive-words.sqlite`) by its indexed `mid` column
+(covering stamped, `Message-ID`-hashed and headerless mails in one range
+lookup). Each candidate's bytes are checked against the asked ID before
+anything is printed or written (re-levelling once if a file changed or
+vanished), and any unreadable mail in scope stops `show` and `save` with
+ERROR 360 rather than resolving an ambiguous prefix or claiming `no mail`. A
+prefix shared by several mails is answered with the list of candidates.
 
 `my-mail find --folder:X/ -i` (`--interactive`) opens that one folder in
 mutt instead of listing: `[find] MUTT -f <its maildir++ directory>`,

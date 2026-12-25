@@ -9484,13 +9484,23 @@ def mail_words(m: Cand) -> str:
     return " ".join(dict.fromkeys(w for t in texts for w in words_of(t)))
 
 
+def cand_from_bytes(raw: bytes, folder: str, arrival: Callable[[], float], r: Reading,
+                    where: str = "", path: Callable[[], str] = lambda: "") -> Cand:
+    """A Cand backed by already-read bytes RAW -- show and save then read the
+    exact bytes whose ID was checked, never reopening the file."""
+    return Cand(raw, lambda: raw, folder, arrival, r, where, path=path)
+
+
 def index_open(path: Path) -> sqlite3.Connection:
-    """The word+ID index at PATH, made when missing or rebuilt on a schema
-    version change: per folder the times of its cur/ and new/ when it was last
-    read whole; per mail its folder, key, mail_id (mid), date (when) and size
-    (vsize); its words in FTS5, contentless -- found, never shown. Err 301:
-    this python's sqlite cannot hold them."""
+    """The word+ID index at PATH, made 0600 when missing (and tightened to 0600
+    at every open) or rebuilt on a schema version change: per folder the times
+    of its cur/ and new/ when it was last read whole; per mail its folder, key,
+    mail_id (mid), date (when) and size (vsize); its words in FTS5, contentless
+    -- found, never shown. Err 301: this python's sqlite cannot hold them."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    os.chmod(path, 0o600)
     db = sqlite3.connect(path)
     try:
         ver = db.execute("PRAGMA user_version").fetchone()[0]
@@ -9529,10 +9539,11 @@ def index_drop(db: sqlite3.Connection, ids: list[int]) -> None:
 @dataclass(frozen=True)
 class Synced:
     """What index_sync did: mails READ into the index, GONE out of it, BAD
-    unreadable -- left for the next run."""
+    unreadable -- left for the next run, with BAD_FILES naming each (folder, key)."""
     read: int
     gone: int
     bad: int
+    bad_files: tuple[tuple[str, str], ...] = ()
 
 
 def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, what: str = "archive's") -> Synced:
@@ -9571,13 +9582,14 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
     if todo > INDEX_COMMIT:
         out.msg(f"the {what} index reads {num(todo)} new mails first" + ("" if out.verbose else " (-V: progress)"))
     read = bad = 0
+    bad_files: list[tuple[str, str]] = []
     for ref, stamp, new in work:
         f = ref.folder
         whole = True
         for k in new:
             try:
                 raw = f.raw(k)
-                m = Cand(raw, lambda: raw, ref.shown, arrival_of(f, k), r)
+                m = cand_from_bytes(raw, ref.shown, arrival_of(f, k), r)
                 row = (ref.shown, k, m.mid(), m.when(), m.vsize())
                 words = mail_words(m)
             except FileNotFoundError:
@@ -9585,6 +9597,7 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
             except OSError as e:
                 out.dbg(f"unreadable: {e}")
                 bad += 1
+                bad_files.append((ref.shown, k))
                 whole = False
                 continue
             i = db.execute("INSERT INTO mail(folder, key, mid, whn, vsize) VALUES (?, ?, ?, ?, ?)", row).lastrowid
@@ -9598,7 +9611,7 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
         if whole:
             db.execute("INSERT OR REPLACE INTO folder(name, cur, new) VALUES (?, ?, ?)", (ref.shown, *stamp))
         db.commit()
-    return Synced(read, gone, bad)
+    return Synced(read, gone, bad, tuple(bad_files))
 
 
 def index_ids(db: sqlite3.Connection, needs: list[Need]) -> set[int] | None:
@@ -9666,7 +9679,7 @@ def index_scope(c: Config, out: Out, q: Query, where: str, line: list[str]) -> S
     keep = set(folder_scope(ref_names(refs), q.folders, q.recurse)) if q.folders else {ref.shown for ref in refs}
     r = reading_of(c)
     try:
-        with flocked(path.with_suffix(".lock"), out, f"find ({label})"):
+        with flocked(path.with_suffix(".lock"), out, f"find ({label})", said=True):
             db = index_open(path)
             try:
                 done = index_sync(db, out, refs, r, what)
@@ -9858,35 +9871,76 @@ def parse_handle(out: Out, verb: str, args: list[str]) -> HandleArgs:
 def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[str]) -> list[Cand]:
     """The mails of your mailbox (WHERE '') or the archive ('archive') whose ID
     starts with H.prefix, looked up in the word+ID index (index_sync, then an
-    indexed prefix range query on mail.mid)."""
+    indexed prefix range query on mail.mid). Verifies each candidate's bytes
+    against its indexed mid (re-levelling once if stale or vanished) and stops
+    with Err 360 when any mail in scope is unreadable."""
     refs, path, label, what = index_target(c, where, line[0], line)
     keep = set(folder_scope(ref_names(refs), h.folders, h.recurse)) if h.folders else {ref.shown for ref in refs}
+    by = {ref.shown: ref.folder for ref in refs}
     r = reading_of(c)
     hi = h.prefix + "{"
-    try:
-        with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})"):
-            db = index_open(path)
-            try:
-                index_sync(db, out, refs, r, what)
-                rows: list[tuple[str, str]] = db.execute(
-                    "SELECT folder, key FROM mail WHERE mid >= ? AND mid < ?", (h.prefix, hi)
-                ).fetchall()
-            finally:
-                db.close()
-    except sqlite3.Error as e:
-        raise Err("302", f"{line[0]} ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
-    by = {ref.shown: ref.folder for ref in refs}
-    found: list[Cand] = []
-    for fo, k in rows:
-        if fo not in keep or fo not in by:
-            continue
-        f = by[fo]
+    drop: list[tuple[str, str]] = []  # stale (folder, key) rows whose bytes changed or vanished
+
+    for attempt in range(2):
         try:
-            head = f.head(k)
-        except FileNotFoundError:
+            with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})", said=True):
+                db = index_open(path)
+                try:
+                    if drop:
+                        for fo, k in drop:
+                            row = db.execute("SELECT id FROM mail WHERE folder = ? AND key = ?", (fo, k)).fetchone()
+                            if row is not None:
+                                index_drop(db, [row[0]])
+                            db.execute("DELETE FROM folder WHERE name = ?", (fo,))
+                        db.commit()
+                        drop.clear()
+                    done = index_sync(db, out, refs, r, what)
+                    rows: list[tuple[str, str, str]] = db.execute(
+                        "SELECT folder, key, mid FROM mail WHERE mid >= ? AND mid < ?", (h.prefix, hi)
+                    ).fetchall()
+                finally:
+                    db.close()
+        except sqlite3.Error as e:
+            raise Err("302", f"{line[0]} ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
+
+        unreadable: list[str] = [f"{fo}/{k}" for fo, k in done.bad_files if fo in keep]
+        found: list[Cand] = []
+        stale: list[tuple[str, str]] = []
+        for fo, k, want_mid in rows:
+            if fo not in keep or fo not in by:
+                continue
+            f = by[fo]
+            try:
+                raw = f.raw(k)
+            except FileNotFoundError:
+                stale.append((fo, k))
+                continue
+            except OSError:
+                unreadable.append(f"{fo}/{k}")
+                continue
+            m = cand_from_bytes(raw, fo, arrival_of(f, k), r, where, path=file_of(f, k))
+            actual = m.mid()
+            if actual != want_mid or not actual.startswith(h.prefix):
+                stale.append((fo, k))
+                continue
+            found.append(m)
+
+        if unreadable:
+            who = pwd.getpwuid(os.geteuid()).pw_name
+            shown = ", ".join(unreadable[:3]) + (f", +{len(unreadable) - 3} more" if len(unreadable) > 3 else "")
+            tail = "nothing written" if line[0] == "save" else "nothing shown"
+            raise Err("360", f"{line[0]} {h.shown}: {num(len(unreadable))} mail{'s' if len(unreadable) != 1 else ''} "
+                             f"in scope unreadable as {who} ({shown}) -- which mail {h.prefix} is stays open; "
+                             f"{tail}", 2)
+        if not stale:
+            return found
+        if attempt == 0:
+            drop = stale
             continue
-        found.append(Cand(head, loader(f, k), fo, arrival_of(f, k), r, where, path=file_of(f, k)))
-    return found
+        shown_stale = ", ".join(f"{fo}/{k}" for fo, k in stale[:3])
+        tail = "nothing written" if line[0] == "save" else "nothing shown"
+        raise Err("361", f"{line[0]} {h.shown}: index stale for {shown_stale} after re-sync -- {tail}", 2)
+    return []
 
 
 def files_candidates(c: Config, out: Out, h: HandleArgs, arg: str) -> list[Cand]:
@@ -22464,6 +22518,98 @@ def t_show(w: World, check: Checks) -> None:
           and r.stdout.decode().startswith(f"ID:      {i2}:archive  (OUTGOING)\n"))
 
 
+def t_index_resolve(w: World, check: Checks) -> None:
+    """Task I / design f80756 unit 3: save and show never write or print bytes whose ID differs from
+    the asked ID (stale same-key replacement), nor resolve a prefix or claim 'no mail' while an
+    in-scope mail is unreadable; index files are 0600."""
+    find_world(w)
+    t = w.t
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    m_orig = raw_mail("original", "orig body\n", extra="My-Mail-ID: bbccee123456\n")
+    m_other = raw_mail("replacement", "other body\n", extra="My-Mail-ID: 012300123456\n")
+    m_same_pre = raw_mail("same prefix", "prefix body\n", extra="My-Mail-ID: bbcc99123456\n")
+    m_twin = raw_mail("twin", "twin body\n", extra="My-Mail-ID: bbcc00123456\n")
+    p_orig = md_put(t / "md", "1.orig", m_orig)
+    # Build the index first
+    w.run("find", "--size:-0")
+    idx = t / MAILDIR_WORDS
+    check(f"index_open: maildir-words.sqlite is 0600 [{oct(idx.stat().st_mode & 0o777)}]",
+          (idx.stat().st_mode & 0o777) == 0o600)
+    # Probe 1a: replace file atomically at the SAME full key by a mail with a different ID
+    tmp = p_orig.with_name(".tmp.replace")
+    tmp.write_bytes(m_other)
+    os.replace(tmp, p_orig)
+    dl = t / "dl1"
+    dl.mkdir()
+    r = w.run("save", "bbccee123456", str(dl), "--mail")
+    check(f"save after same-key replacement: refuses (rc 2, ERROR 061), never writes 012300123456 "
+          f"[rc {r.returncode}] [{list(dl.iterdir())}] [{r.stderr.decode().strip()}]",
+          r.returncode == 2 and b"ERROR 061" in r.stderr and not list(dl.iterdir()))
+    r = w.run("show", "bbccee123456")
+    check(f"show after same-key replacement: refuses (rc 2), never prints 012300123456 "
+          f"[rc {r.returncode}] [{r.stdout.decode()!r}]",
+          r.returncode == 2 and "012300123456" not in r.stdout.decode() and "other body" not in r.stdout.decode())
+    # Probe 1b: replace file at same key by a different mail sharing the asked prefix 'bbcc'
+    p_orig.write_bytes(m_orig)
+    # force index to hold bbccee123456 again
+    (t / MAILDIR_WORDS).unlink()
+    w.run("find", "--size:-0")
+    tmp.write_bytes(m_same_pre)
+    os.replace(tmp, p_orig)
+    dl2 = t / "dl2"
+    dl2.mkdir()
+    r = w.run("save", "bbcc", str(dl2), "--mail")
+    saved = [p.name for p in dl2.iterdir()]
+    check(f"save bbcc after same-key replacement by bbcc99123456: re-syncs and saves verified bbcc99123456 "
+          f"[rc {r.returncode}] {saved}",
+          r.returncode == 0 and len(saved) == 1 and "[bbcc99123456].eml" in saved[0])
+    # Restore p_orig to bbccee123456 for unreadable probes
+    p_orig.write_bytes(m_orig)
+    (t / MAILDIR_WORDS).unlink()
+    w.run("find", "--size:-0")
+    if os.geteuid() != 0:
+        # Probe 2a: competing twin unreadable before sync -> save/show bbcc stop with ERROR 360, rc 2
+        p_twin = md_put(t / "md", "2.twin", m_twin)
+        p_twin.chmod(0)
+        dl3 = t / "dl3"
+        dl3.mkdir()
+        r = w.run("save", "bbcc", str(dl3), "--mail")
+        check(f"save bbcc with unreadable twin: stops with ERROR 360, rc 2, nothing written "
+              f"[rc {r.returncode}] {list(dl3.iterdir())} [{r.stderr.decode().strip()}]",
+              r.returncode == 2 and b"ERROR 360" in r.stderr and not list(dl3.iterdir()))
+        r = w.run("show", "bbcc")
+        check(f"show bbcc with unreadable twin: stops with ERROR 360, rc 2, nothing shown "
+              f"[rc {r.returncode}] [{r.stdout.decode()!r}]",
+              r.returncode == 2 and b"ERROR 360" in r.stderr and not r.stdout)
+        # Probe 2c: asking for the unreadable mail's own ID -> ERROR 360, never definitive ERROR 061
+        r = w.run("show", "bbcc00123456")
+        check(f"show unreadable mail's own ID: ERROR 360, never definitive 'no mail' (ERROR 061) "
+              f"[rc {r.returncode}] [{r.stderr.decode().strip()}]",
+              r.returncode == 2 and b"ERROR 360" in r.stderr and b"ERROR 061" not in r.stderr)
+        # Once readable: ambiguous prefix -> ERROR 062, rc 2
+        p_twin.chmod(0o600)
+        r = w.run("save", "bbcc", str(dl3), "--mail")
+        check(f"save bbcc once twin readable: ambiguous ERROR 062, rc 2, nothing written "
+              f"[rc {r.returncode}] {list(dl3.iterdir())}",
+              r.returncode == 2 and b"ERROR 062" in r.stderr and not list(dl3.iterdir()))
+        # Probe 2b: twin already indexed, then chmod 0 without changing cur/ mtime -> ERROR 360
+        cur_st = (t / "md" / "cur").stat()
+        p_twin.chmod(0)
+        os.utime(t / "md" / "cur", ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns))
+        r = w.run("save", "bbcc", str(dl3), "--mail")
+        check(f"save bbcc with already-indexed twin made unreadable (dir mtime kept): ERROR 360, rc 2, nothing written "
+              f"[rc {r.returncode}] {list(dl3.iterdir())}",
+              r.returncode == 2 and b"ERROR 360" in r.stderr and not list(dl3.iterdir()))
+        p_twin.chmod(0o600)
+        # Probe 2d: unreadable mail in out-of-scope folder .Other does not block --folder:INBOX
+        p_other = md_put(t / "md" / ".Other", "3.other", raw_mail("locked", extra="My-Mail-ID: aabbccddeeff\n"))
+        p_other.chmod(0)
+        r = w.run("show", "bbccee123456", "--folder:INBOX")
+        p_other.chmod(0o600)
+        check(f"show --folder:INBOX with unreadable mail in .Other: succeeds [rc {r.returncode}]",
+              r.returncode == 0 and "ID:      bbccee123456  (INBOX)" in r.stdout.decode())
+
+
 def t_save(w: World, check: Checks) -> None:
     find_world(w)
     t = w.t
@@ -28134,7 +28280,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "mailbox_merge_race", "mailbox_duplicates_rm", "mailbox_duplicates_refused", "mailbox_duplicates_mbox_refused", "mailbox_duplicates_R", "mailbox_diff_more",
                 "mailbox_interrupt", "find_and", "find_header", "find_body", "find_date", "find_size", "find_folder",
                 "find_attachment", "find_in", "find_doveadm", "find_archive", "find_cli", "find_interrupt", "find_bounce", "find_8bit",
-                "show", "save", "accounts_parse", "accounts_record", "password_cli", "password_copy",
+                "show", "index_resolve", "save", "accounts_parse", "accounts_record", "password_cli", "password_copy",
                 "password_set", "password_leak", "password_staged", "password_detached", "password_refused",
                 "password_tty", "password_copies", "status_accounts", "password_unnamed", "accounts_empty_secrets",
                 "password_interrupted", "password_caught_up", "password_echo_off", "password_retry", "password_asked_last", "password_guards", "password_first",
