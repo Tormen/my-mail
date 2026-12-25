@@ -980,45 +980,39 @@ reason (`content not read in 2: 1 .doc, 1 encrypted .pdf`) -- never quietly
 treated as "no match". A near-miss is answered with the filter meant
 (`--sbuject:x` -> `you mean: --subject:x`).
 
-**Where it looks.** By default find searches your mailbox on the mailbox
-host -- every folder, through dovecot, as you: the filters become ONE
-`doveadm fetch` whose query narrows the set (`[find] DOVEADM`, with the
-config you can read), and every filter is then judged on what it returns,
-the same checks as for `--in`. On another host `find` and `show` run there
-instead: ssh to the first `LOCAL_MAILBOX_HOSTS` (`[warn] SSH`; no prompt, no
-input sent), the far my-mail as `[warn] MY_MAIL_COMMAND`, your `-Q`/`-V`/`-D`
-along, marked `MY_MAIL_HOP=1` as `-i` is below; the exit is that run's (255:
-ssh failed). A `--in` of a path on this host is searched here. `save` stays
-here -- over ssh its files would land on the mailbox host: it refuses and
-names the ssh line (quoted for the far shell) or `--in`; before DOVEADM's
-config exists it says that, and offers `--in ~/.maildir`. `--in` a path
-reads the files through the mailbox layer (MAILBOX).
-
-`--in archive` searches the archive's word index, `archive-words.sqlite`
-beside `ARCHIVE_QUEUE` (SQLite FTS5, the stdlib's; run as `LOCAL_USER`,
-whose file it is). Each run first brings it level: a folder whose `cur/`
-and `new/` kept their times since it was last read whole is not even
-listed; in another the mails gone are dropped and the new ones read (a
-first build reads the whole archive, hours on hub; Ctrl-C keeps what was
-read). Every filter's words, dates and sizes then narrow the mails to read,
-and each one left is judged as with `--in` a path, so the index never loses
-a match: `[archive index, 2 candidates of 412 307 mails, indexed 3 new]`.
-A broken index is ERROR 302: trash it, the next run builds it anew. `show`
-and `save` of an `<ID>:archive` ask doveadm with the archive account's
-location (`-o mail_location=` its `[account:archive] DOVECOT_MAIL`, no
-`-u`).
+**Where it looks.** By default `find`, `show` and `save` search your live
+mailbox on the mailbox host (`[mailhost] MAILDIR`) through its word and ID
+index, `maildir-words.sqlite` beside `ARCHIVE_QUEUE`, and `--in archive`
+searches `archive-words.sqlite` the same way (SQLite FTS5, the stdlib's;
+run as `LOCAL_USER`, whose files they are). Each run first brings the index
+level: a folder whose `cur/` and `new/` kept their times since it was last
+read whole is not even listed; in another the mails gone are dropped and the
+new ones read once each (a first build reads the whole store; Ctrl-C keeps
+what was read). Every filter's words, dates and sizes narrow the mails to
+read, and each one left is judged as with `--in` a path, so the index never
+loses a match: `[mailbox index, 2 candidates of 220 803 mails]`, `[archive
+index, 2 candidates of 412 307 mails, indexed 3 new]`. A broken index is
+ERROR 302: trash it, the next run builds it anew. On another host `find` and
+`show` run on the mailbox host instead: ssh to the first `LOCAL_MAILBOX_HOSTS`
+(`[warn] SSH`; no prompt, no input sent), the far my-mail as `[warn]
+MY_MAIL_COMMAND`, your `-Q`/`-V`/`-D` along, marked `MY_MAIL_HOP=1` as `-i`
+is below; the exit is that run's (255: ssh failed). A `--in` of a path on
+this host is searched here. `save` stays here -- over ssh its files would
+land on the mailbox host: it refuses and names the ssh line (quoted for the
+far shell) or `--in`. `--in` a path reads the files through the mailbox layer
+(MAILBOX).
 
 Each mail is shown by its ID (MAILBOX), whole. A mail found with `--in` is
 keyed `<ID>:<MAILBOX>`, and that key is what `show` and `save` take. The
-summary carries its raw value: `[doveadm rc 0, 2 candidates]`, `[read 45 823
-mails in ~/.maildir_backup.MAIN, 0 unreadable]`. SUBJECT is cut at 48
-characters; `-V` prints it whole and adds each mail's file and its
+summary carries its raw value: `[mailbox index, 2 candidates of 220 803 mails]`,
+`[read 45 823 mails in ~/.maildir_backup.MAIN, 0 unreadable]`. SUBJECT is cut
+at 48 characters; `-V` prints it whole and adds each mail's file and its
 attachments.
 
     $ my-mail find invoice --folder:ich --date:+2026-10-01
     ID            DATE              FROM                 SUBJECT        FOLDER
     e81b04a7c3d2  2026-10-29 17:40  billing@example.com  Invoice #4411  Mine.ich  [1 attachment, 48K]
-    1 mail [doveadm rc 0, 2 candidates]
+    1 mail [mailbox index, 2 candidates of 220 803 mails]
 
 `my-mail show <ID>` prints the mail: From, To, Cc, Date and Subject, its
 text (HTML read as text when there is no plain part), and its attachments.
@@ -1055,9 +1049,10 @@ When one file cannot be saved, the ones saved before it are named
 
 `show` and `save` take an ID of 4 hex or more, `<ID>:<MAILBOX>` (the same
 as `<ID> --in <MAILBOX>`), and `--folder:X [-R]` to narrow. In your mailbox
-the ID is looked up in two steps: the stamped mails (`HEADER My-Mail-ID`),
-then the older unstamped ones by their hashed Message-ID, in one fetch. A
-prefix shared by several mails is answered with the list of candidates.
+and in `archive`, the ID is looked up in the word+ID index (`maildir-words.sqlite`
+/ `archive-words.sqlite`) by its indexed `mid` column (covering stamped,
+`Message-ID`-hashed and headerless mails in one range lookup). A prefix shared
+by several mails is answered with the list of candidates.
 
 `my-mail find --folder:X/ -i` (`--interactive`) opens that one folder in
 mutt instead of listing: `[find] MUTT -f <its maildir++ directory>`,

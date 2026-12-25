@@ -7782,12 +7782,11 @@ def cmd_mailbox(c: Callable[[], Config], out: Out, args: list[str]) -> int:
 
 # =========================================================================
 # find, show, save -- search the mail, as you. In your dovecot mailbox the
-# filters become ONE doveadm query that narrows the set, and Python decides
-# every filter on what it returns; with --in a mailbox is read through the
-# mailbox layer above. Either way the same checks judge each mail.
+# filters narrow through the word+ID index (maildir-words.sqlite /
+# archive-words.sqlite), and Python decides every filter on each candidate;
+# with --in a path, the mailbox is read through the mailbox layer above.
 # =========================================================================
 
-FIND_FIELDS: Final = "mailbox mailbox-guid uid guid date.received size.virtual hdr imap.bodystructure"
 SUBJECT_MAX: Final = 48     # find: SUBJECT cut here (-V: whole)
 PDF_TIMEOUT: Final = 10     # s: pdftotext per PDF
 QUARANTINE: Final = "com.apple.quarantine"
@@ -9313,73 +9312,45 @@ def flocked(path: Path, out: Out, what: str, said: bool = False) -> Generator[No
         yield  # closing FH releases the lock
 
 
+DOVE_TEXT_BATCH: Final = 100  # no-Message-ID mails fetched per doveadm call in dove_ids
+
+
 def dove_ids(out: Out, d: Dove, names: list[str], ids: list[str]) -> list[tuple[dict[str, str], str]]:
     """The mails of folders NAMES, each with its mail_id, in ONE fetch of the fields dovecot keeps in its
     cache -- never the header of every mail. IDS all Message-IDs: only the mails carrying one of them (a
-    search). A mail with neither My-Mail-ID nor Message-ID is read whole; one gone meanwhile is left out."""
+    search). Mails with neither My-Mail-ID nor Message-ID are fetched in batches (DOVE_TEXT_BATCH) rather
+    than one doveadm call per UID; one gone meanwhile is left out."""
     if not names:
         return []
     search = or_group(*(["HEADER", "Message-ID", i] for i in ids)) if all(i.startswith("<") for i in ids) else []
     found: list[tuple[dict[str, str], str]] = []
+    need_text: list[dict[str, str]] = []
     for row in doveadm(out, d, "fetch", "mailbox mailbox-guid uid flags hdr.my-mail-id hdr.message-id",
                        *or_terms("mailbox", names), *search):
         if row.get("mailbox") not in names:
             continue
         stamp, msgid = row.get("hdr.my-mail-id", "").strip(), row.get("hdr.message-id", "").strip().lower()
         if _HEX12.fullmatch(stamp):
-            mid = stamp
+            found.append((row, stamp))
         elif msgid:
-            mid = hashlib.sha256(msgid.encode()).hexdigest()[:12]
+            found.append((row, hashlib.sha256(msgid.encode()).hexdigest()[:12]))
         else:
-            try:
-                mid = mail_id(dove_text(out, d, row["mailbox-guid"], row["uid"]))
-            except FileNotFoundError:
-                continue
-        found.append((row, mid))
+            need_text.append(row)
+    for i in range(0, len(need_text), DOVE_TEXT_BATCH):
+        chunk = need_text[i:i + DOVE_TEXT_BATCH]
+        by_key = {(r["mailbox-guid"], r["uid"]): r for r in chunk}
+        query = or_group(*(["(", "mailbox-guid", r["mailbox-guid"], "uid", r["uid"], ")"] for r in chunk))
+        for trow in doveadm(out, d, "fetch", "mailbox-guid uid text", *query):
+            orig = by_key.get((trow.get("mailbox-guid", ""), trow.get("uid", "")))
+            if orig is not None:
+                found.append((orig, mail_id(trow.get("text", "").encode("utf-8", errors="surrogateescape"))))
     return found
-
-
-def dove_text(out: Out, d: Dove, mg: str, uid: str) -> bytes:
-    """One mail's whole text from dovecot; a mail gone meanwhile is FileNotFoundError, as a file's."""
-    rows = doveadm(out, d, "fetch", "text", "mailbox-guid", mg, "uid", uid)
-    if not rows:
-        raise FileNotFoundError(f"{mg} uid {uid}")
-    return rows[0].get("text", "").encode("utf-8", errors="surrogateescape")
-
-
-def dove_file(root: Path, folder: str, guid: str) -> str:
-    """-V: a dovecot mail's file -- in maildir its GUID is the file's base name."""
-    d = folder_dir(root, folder)
-    for sub in ("cur", "new"):
-        for p in (d / sub).glob(glob.escape(guid) + "*"):
-            if p.name == guid or p.name.startswith(guid + ":"):
-                return str(p)
-    return f"{folder}, guid {guid} (no file found)"
-
-
-def dove_cand(out: Out, d: Dove, row: dict[str, str], r: Reading, where: str) -> Cand:
-    mg, uid, folder, guid = row.get("mailbox-guid", ""), row.get("uid", ""), row.get("mailbox", ""), row.get("guid", "")
-    try:
-        atts: list[Att] | None = bs_atts(row.get("imap.bodystructure", ""))
-    except ValueError:
-        atts = None  # read from the mail instead
-    vs = row.get("size.virtual", "")
-    rec = row.get("date.received", "")
-
-    def arrival() -> float:
-        try:
-            return time.mktime(time.strptime(rec, "%Y-%m-%d %H:%M:%S"))
-        except ValueError:
-            return 0.0
-    return Cand(row.get("hdr", "").encode("utf-8", errors="surrogateescape"), lambda: dove_text(out, d, mg, uid),
-                folder, arrival, r, where, int(vs) if vs.isdigit() else None, atts,
-                lambda: dove_file(d.root, folder, guid))
 
 
 @dataclass
 class Scope:
     """What one place searched gave: the mails that matched, and the raw
-    value for the summary ('doveadm rc 0, 2 candidates', 'read ... mails')."""
+    value for the summary ('mailbox index, 2 candidates ...', 'read ... mails')."""
     matched: list[Cand]
     said: str
 
@@ -9405,24 +9376,6 @@ def judged(out: Out, cands: Iterator[Cand], filters: list[Filter], unread: list[
         if ok:
             hit.append(m)
     return hit
-
-
-def dove_scope(c: Config, out: Out, q: Query, line: list[str]) -> Scope:
-    """Your mailbox through doveadm: ONE fetch with every filter's terms;
-    Python then decides each candidate."""
-    d = dove_of(c, "", line)
-    scope: list[str] = []
-    if q.folders:
-        names = [r.get("mailbox", "") for r in doveadm(out, d, "mailbox", "list")]
-        scope = or_terms("mailbox", folder_scope([named(n) for n in names], q.folders, q.recurse))
-    terms = scope + [t for f in q.filters for t in f.terms()]
-    rows = doveadm(out, d, "fetch", FIND_FIELDS, *(terms or ["all"]))
-    r = reading_of(c)
-    unread: list[str] = []
-    bad = [0]
-    hit = judged(out, (dove_cand(out, d, row, r, "") for row in rows), q.filters, unread, bad)
-    said = f"doveadm rc 0, {num(len(rows))} candidates" + unread_said(unread)
-    return Scope(hit, said + (f", {num(bad[0])} unreadable" if bad[0] else ""))
 
 
 def unread_said(unread: list[str]) -> str:
@@ -9496,23 +9449,29 @@ def files_scope(c: Config, out: Out, q: Query, arg: str) -> Scope:
     return Scope(hit, f"read {num(n[0])} mails in {shown}, {num(bad[0])} unreadable" + unread_said(unread))
 
 
+MAILDIR_WORDS: Final = "maildir-words.sqlite"
+"""Beside ARCHIVE_QUEUE: your live mailbox's word+ID index find/show/save search, its lock
+'maildir-words.lock' beside it. Trashed, the next run builds it anew."""
 ARCHIVE_WORDS: Final = "archive-words.sqlite"
-"""Beside ARCHIVE_QUEUE: the archive's word index find --in archive searches (index_scope), its lock
-'archive-words.lock' beside it. Trashed, the next find --in archive builds it anew."""
+"""Beside ARCHIVE_QUEUE: the archive's word+ID index find/show/save --in archive search (index_scope /
+index_candidates), its lock 'archive-words.lock' beside it. Trashed, the next run builds it anew."""
+INDEX_VERSION: Final = 2
 INDEX_SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS folder(name TEXT PRIMARY KEY, cur INTEGER NOT NULL, new INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY, folder TEXT NOT NULL, key TEXT NOT NULL,
-                                whn REAL NOT NULL, vsize INTEGER NOT NULL, UNIQUE(folder, key));
+                                mid TEXT NOT NULL, whn REAL NOT NULL, vsize INTEGER NOT NULL,
+                                UNIQUE(folder, key));
+CREATE INDEX IF NOT EXISTS mail_mid ON mail(mid);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(w, tokenize='ascii', content='', contentless_delete=1);
 CREATE VIRTUAL TABLE IF NOT EXISTS vocab USING fts5vocab(words, 'row');
 """
-INDEX_COMMIT: Final = 500    # mails read into the archive's index per commit: Ctrl-C loses at most these
+INDEX_COMMIT: Final = 500    # mails read into the index per commit: Ctrl-C loses at most these
 INDEX_TERMS: Final = 5000    # index words one word of a filter may stand for; more, and it does not narrow
 INDEX_CHUNK: Final = 500     # ids or words in one SQL statement
 
 
 def words_of(text: str) -> list[str]:
-    """The words the archive's index knows a text by: its runs of letters and
+    """The words the index knows a text by: its runs of letters and
     digits, casefolded. A text that contains X (has) holds each such run of X
     inside one of its own -- so the index narrows and never loses a mail."""
     return re.findall(r"[^\W_]+", text.casefold())
@@ -9526,17 +9485,26 @@ def mail_words(m: Cand) -> str:
 
 
 def index_open(path: Path) -> sqlite3.Connection:
-    """The archive's word index at PATH, made when missing: per folder the
-    times of its cur/ and new/ when it was last read whole; per mail its
-    folder, key, date (when) and size (vsize); its words in FTS5, contentless
-    -- found, never shown. Err 301: this python's sqlite cannot hold them."""
+    """The word+ID index at PATH, made when missing or rebuilt on a schema
+    version change: per folder the times of its cur/ and new/ when it was last
+    read whole; per mail its folder, key, mail_id (mid), date (when) and size
+    (vsize); its words in FTS5, contentless -- found, never shown. Err 301:
+    this python's sqlite cannot hold them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     try:
+        ver = db.execute("PRAGMA user_version").fetchone()[0]
+        if ver != INDEX_VERSION:
+            db.executescript("DROP TABLE IF EXISTS vocab; DROP TABLE IF EXISTS words;"
+                             " DROP TABLE IF EXISTS mail; DROP TABLE IF EXISTS folder;")
         db.executescript(INDEX_SCHEMA)
+        if ver != INDEX_VERSION:
+            db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+            db.commit()
     except sqlite3.OperationalError as e:
         db.close()
         if "fts5" in str(e) or "contentless_delete" in str(e):
-            raise Err("301", f"find --in archive: the sqlite {sqlite3.sqlite_version} of {sys.executable} has no "
+            raise Err("301", f"word index: the sqlite {sqlite3.sqlite_version} of {sys.executable} has no "
                              f"FTS5 with contentless_delete (sqlite 3.43 on) -- {e}", 2) from e
         raise
     return db
@@ -9567,13 +9535,13 @@ class Synced:
     bad: int
 
 
-def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading) -> Synced:
-    """Bring the index level with the archive's folders REFS. A folder whose
-    cur/ and new/ still have the times stored is not even listed; in another
-    the mails gone are dropped (a file renamed for new flags is gone and new)
-    and the new ones read, committed every INDEX_COMMIT mails -- its times
-    stored only once every mail was read, so what an interrupt or an
-    unreadable file left is the next run's."""
+def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, what: str = "archive's") -> Synced:
+    """Bring the index level with folders REFS. A folder whose cur/ and new/
+    still have the times stored is not even listed; in another the mails gone
+    are dropped (a file renamed for new flags is gone and new) and the new ones
+    read once each, committed every INDEX_COMMIT mails -- its times stored only
+    once every mail was read, so what an interrupt or an unreadable file left
+    is the next run's."""
     names = sorted(ref.shown for ref in refs)
     gone = 0
     for (n,) in db.execute("SELECT DISTINCT folder FROM mail").fetchall():
@@ -9581,7 +9549,10 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading) ->
             ids = [i for (i,) in db.execute("SELECT id FROM mail WHERE folder = ?", (n,)).fetchall()]
             index_drop(db, ids)
             gone += len(ids)
-    db.execute(f"DELETE FROM folder WHERE name NOT IN ({','.join('?' * len(names))})", names)
+    if names:
+        db.execute(f"DELETE FROM folder WHERE name NOT IN ({','.join('?' * len(names))})", names)
+    else:
+        db.execute("DELETE FROM folder")
     work: list[tuple[Ref, tuple[int, int], list[str]]] = []
     for ref in refs:
         stamp = (dir_time(ref.folder.path / "cur"), dir_time(ref.folder.path / "new"))  # before listing
@@ -9598,15 +9569,16 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading) ->
     db.commit()
     todo = sum(len(new) for *_, new in work)
     if todo > INDEX_COMMIT:
-        out.msg(f"the archive's index reads {num(todo)} new mails first" + ("" if out.verbose else " (-V: progress)"))
+        out.msg(f"the {what} index reads {num(todo)} new mails first" + ("" if out.verbose else " (-V: progress)"))
     read = bad = 0
     for ref, stamp, new in work:
         f = ref.folder
         whole = True
         for k in new:
             try:
-                m = Cand(f.head(k), loader(f, k), ref.shown, arrival_of(f, k), r)
-                row = (ref.shown, k, m.when(), m.vsize())
+                raw = f.raw(k)
+                m = Cand(raw, lambda: raw, ref.shown, arrival_of(f, k), r)
+                row = (ref.shown, k, m.mid(), m.when(), m.vsize())
                 words = mail_words(m)
             except FileNotFoundError:
                 continue  # gone meanwhile: the next run drops nothing for it
@@ -9615,14 +9587,14 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading) ->
                 bad += 1
                 whole = False
                 continue
-            i = db.execute("INSERT INTO mail(folder, key, whn, vsize) VALUES (?, ?, ?, ?)", row).lastrowid
+            i = db.execute("INSERT INTO mail(folder, key, mid, whn, vsize) VALUES (?, ?, ?, ?, ?)", row).lastrowid
             assert i is not None
             db.execute("INSERT INTO words(rowid, w) VALUES (?, ?)", (i, words))
             read += 1
             if read % INDEX_COMMIT == 0:
                 db.commit()
             if read % PROGRESS == 0:
-                out.det(f"the archive's index: {num(read)} of {num(todo)} new mails read")
+                out.det(f"the {what} index: {num(read)} of {num(todo)} new mails read")
         if whole:
             db.execute("INSERT OR REPLACE INTO folder(name, cur, new) VALUES (?, ?, ?)", (ref.shown, *stamp))
         db.commit()
@@ -9655,33 +9627,55 @@ def index_ids(db: sqlite3.Connection, needs: list[Need]) -> set[int] | None:
     return sets[0].intersection(*sets[1:]) if sets else None
 
 
-def index_scope(c: Config, out: Out, q: Query) -> Scope:
-    """--in archive: the archive's word index brought level with its folders
-    (index_sync), narrowed by every filter's need (index_ids); each mail
-    left is then read and judged as files_scope's are. As LOCAL_USER only
-    (Err 300): the index is that user's, beside ARCHIVE_QUEUE."""
+def index_target(c: Config, where: str, verb: str, line: list[str]) -> tuple[list[Ref], Path, str, str]:
+    """The mailbox folders, sqlite path, summary label and progress noun for
+    your live mailbox (WHERE '') or the archive ('archive'). Refused off the
+    mailbox host (Err 085) or as another user than LOCAL_USER (Err 300)."""
+    hosts = c.words("warn", "LOCAL_MAILBOX_HOSTS")
+    if not is_mailbox_host(c):  # the remote shell parses the line again: quoted twice
+        raise Err("085", f"no dovecot mailbox on {hostname_short()} "
+                         + (f"(the mailbox host is {hosts[0]}) -- --in <MAILBOX>, or: {ssh_line(hosts[0], line)}"
+                            if hosts
+                            else "(no LOCAL_MAILBOX_HOSTS) -- --in <MAILBOX>"), 2)
     user, me = c.get("mailhost", "LOCAL_USER"), pwd.getpwuid(os.geteuid()).pw_name
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        raise Err("097", f"[mailhost] LOCAL_USER = {user}: no such user on {hostname_short()}", 2) from None
     if me != user:
-        raise Err("300", f"find --in archive: run it as LOCAL_USER {user}, not as {me} -- {user} keeps the "
-                         "archive's index", 2)
-    b = box_of(c.get("mailhost", "ARCHIVE"))
-    want(b, ("archive",), "[mailhost] ARCHIVE must be an archive (.INCOMING + .OUTGOING)")
-    refs = refs_of(b, True, kept=True)
+        what = "archive's" if where == "archive" else "mailbox's"
+        raise Err("300", f"{verb}{' --in archive' if where == 'archive' else ''}: run it as LOCAL_USER {user}, "
+                         f"not as {me} -- {user} keeps the {what} index", 2)
+    base = Path(c.get("mailhost", "ARCHIVE_QUEUE")).parent
+    if where == "archive":
+        b = box_of(c.get("mailhost", "ARCHIVE"))
+        want(b, ("archive",), "[mailhost] ARCHIVE must be an archive (.INCOMING + .OUTGOING)")
+        return refs_of(b, True, kept=True), base / ARCHIVE_WORDS, "archive index", "archive's"
+    b = box_of(str(maildir_of(c)))
+    want(b, ("maildir", "maildir++", "archive"), "[mailhost] MAILDIR must be a maildir")
+    return refs_of(b, True, kept=True), base / MAILDIR_WORDS, "mailbox index", "mailbox's"
+
+
+def index_scope(c: Config, out: Out, q: Query, where: str, line: list[str]) -> Scope:
+    """Your mailbox (WHERE '') or --in archive ('archive'): the word+ID index
+    brought level with its folders (index_sync), narrowed by every filter's
+    need (index_ids); each mail left is then read and judged as files_scope's
+    are. As LOCAL_USER only (Err 300): the index is that user's, beside
+    ARCHIVE_QUEUE."""
+    refs, path, label, what = index_target(c, where, "find", line)
     keep = set(folder_scope(ref_names(refs), q.folders, q.recurse)) if q.folders else {ref.shown for ref in refs}
-    path = Path(c.get("mailhost", "ARCHIVE_QUEUE")).parent / ARCHIVE_WORDS
     r = reading_of(c)
     try:
-        with flocked(path.with_suffix(".lock"), out, "find --in archive"):
+        with flocked(path.with_suffix(".lock"), out, f"find ({label})"):
             db = index_open(path)
             try:
-                done = index_sync(db, out, refs, r)
+                done = index_sync(db, out, refs, r, what)
                 ids = index_ids(db, [f.need() for f in q.filters])
                 rows: list[tuple[int, str, str]] = db.execute("SELECT id, folder, key FROM mail").fetchall()
             finally:
                 db.close()
     except sqlite3.Error as e:
-        raise Err("302", f"find --in archive: its index {path}: {e} -- trash it, the next find --in archive "
-                         "builds it anew", 2) from e
+        raise Err("302", f"find ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
     picked = [(fo, k) for i, fo, k in rows if fo in keep and (ids is None or i in ids)]
     by = {ref.shown: ref.folder for ref in refs}
     bad = [done.bad]
@@ -9697,10 +9691,10 @@ def index_scope(c: Config, out: Out, q: Query) -> Scope:
                 out.dbg(f"unreadable: {e}")
                 bad[0] += 1
                 continue
-            yield Cand(head, loader(f, k), fo, arrival_of(f, k), r, "archive", path=file_of(f, k))
+            yield Cand(head, loader(f, k), fo, arrival_of(f, k), r, where, path=file_of(f, k))
     unread: list[str] = []
     hit = judged(out, cands(), q.filters, unread, bad)
-    said = (f"archive index, {num(len(picked))} candidates of {num(len(rows))} mails"
+    said = (f"{label}, {num(len(picked))} candidates of {num(len(rows))} mails"
             + (f", indexed {num(done.read)} new" if done.read else "") + (f", {num(done.gone)} gone" if done.gone else "")
             + (f", {num(bad[0])} unreadable" if bad[0] else ""))
     return Scope(hit, said + unread_said(unread))
@@ -9721,8 +9715,8 @@ def cmd_find(conf: Callable[[], Config], out: Out, args: list[str]) -> int:
     found: list[Cand] = []
     said: list[str] = []
     for where in q.ins or [""]:
-        s = (dove_scope(c, out, q, ["find", *args]) if where == "" else index_scope(c, out, q)
-             if where == "archive" else files_scope(c, out, q, where))
+        s = (index_scope(c, out, q, where, ["find", *args]) if where in ("", "archive")
+             else files_scope(c, out, q, where))
         found += s.matched
         said.append(s.said)
     found.sort(key=lambda m: m.when())
@@ -9861,31 +9855,37 @@ def parse_handle(out: Out, verb: str, args: list[str]) -> HandleArgs:
     return HandleArgs(m.group(1).lower(), pos[0], ins, folders, recurse, pos[1:], mail)
 
 
-def dove_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[str]) -> list[Cand]:
-    """The mails of your mailbox (or the archive) whose ID starts with the
-    prefix, in two steps: those stamped (HEADER My-Mail-ID), then the older
-    unstamped ones by their hashed Message-ID, in one fetch of the scope."""
-    d = dove_of(c, where, line)
-    scope: list[str] = []
-    if h.folders:
-        names = [r.get("mailbox", "") for r in doveadm(out, d, "mailbox", "list")]
-        scope = or_terms("mailbox", folder_scope([named(n) for n in names], h.folders, h.recurse))
+def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[str]) -> list[Cand]:
+    """The mails of your mailbox (WHERE '') or the archive ('archive') whose ID
+    starts with H.prefix, looked up in the word+ID index (index_sync, then an
+    indexed prefix range query on mail.mid)."""
+    refs, path, label, what = index_target(c, where, line[0], line)
+    keep = set(folder_scope(ref_names(refs), h.folders, h.recurse)) if h.folders else {ref.shown for ref in refs}
     r = reading_of(c)
-    found = [m for m in (dove_cand(out, d, row, r, where) for row in
-                         doveadm(out, d, "fetch", FIND_FIELDS, *scope, "HEADER", "My-Mail-ID", h.prefix))
-             if m.mid().startswith(h.prefix)]
-    for row in doveadm(out, d, "fetch", "mailbox-guid uid hdr.my-mail-id hdr.message-id", *(scope or ["all"])):
-        if _HEX12.fullmatch(row.get("hdr.my-mail-id", "").strip()):
-            continue  # stamped: step one's
-        mg, uid = row.get("mailbox-guid", ""), row.get("uid", "")
-        msgid = row.get("hdr.message-id", "").strip().lower()
+    hi = h.prefix + "{"
+    try:
+        with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})"):
+            db = index_open(path)
+            try:
+                index_sync(db, out, refs, r, what)
+                rows: list[tuple[str, str]] = db.execute(
+                    "SELECT folder, key FROM mail WHERE mid >= ? AND mid < ?", (h.prefix, hi)
+                ).fetchall()
+            finally:
+                db.close()
+    except sqlite3.Error as e:
+        raise Err("302", f"{line[0]} ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
+    by = {ref.shown: ref.folder for ref in refs}
+    found: list[Cand] = []
+    for fo, k in rows:
+        if fo not in keep or fo not in by:
+            continue
+        f = by[fo]
         try:
-            mid = hashlib.sha256(msgid.encode()).hexdigest()[:12] if msgid else mail_id(dove_text(out, d, mg, uid))
+            head = f.head(k)
         except FileNotFoundError:
             continue
-        if mid.startswith(h.prefix):
-            found += [dove_cand(out, d, x, r, where) for x in
-                      doveadm(out, d, "fetch", FIND_FIELDS, "mailbox-guid", mg, "uid", uid)]
+        found.append(Cand(head, loader(f, k), fo, arrival_of(f, k), r, where, path=file_of(f, k)))
     return found
 
 
@@ -9906,7 +9906,7 @@ def the_mail(c: Config, out: Out, h: HandleArgs, line: list[str]) -> tuple[Cand,
     of one mail (one key) are one mail; several keys are Err 062."""
     found: list[Cand] = []
     for where in h.ins or [""]:
-        found += (dove_candidates(c, out, h, where, line) if where in ("", "archive")
+        found += (index_candidates(c, out, h, where, line) if where in ("", "archive")
                   else files_candidates(c, out, h, where))
     by: dict[str, list[Cand]] = {}
     for m in found:
@@ -21960,13 +21960,16 @@ def t_find_date(w: World, check: Checks) -> None:
     before = ["(", "SENTBEFORE", "2026-11-02", "OR", "BEFORE", "2026-11-02", ")"]
     check(f"find --date: dovecot's day terms widened by a day each side, each on the Date: OR the arrival {t0}",
           t0 == (since, before, since + before))
-    dove_world(w, [("INBOX", BS_TEXT, d0), ("INBOX", BS_TEXT, nodate)], received="2026-10-31 00:30:00")
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    arr = time.mktime(time.strptime("2026-10-31 00:30:00", "%Y-%m-%d %H:%M:%S"))
+    md_put(w.t / "md", "1.d0", d0, mtime=arr)
+    md_put(w.t / "md", "2.nd", nodate, mtime=arr)
 
     def dids(v: str) -> list[str]:
         return sorted(ids_in(w.run("find", f"--date:{v}").stdout.decode()))
     got = dids("2026-10-31"), dids("+2026-10-31_0028"), dids("-2026-10-31_0028")
-    check(f"find --date in your mailbox: a mail without Date: judged by its arrival there too -- dovecot's SENTSINCE "
-          f"alone drops it {got}", got == (sorted([i0, ind]), [ind], [i0]))
+    check(f"find --date in your mailbox: a mail without Date: judged by its arrival there too {got}",
+          got == (sorted([i0, ind]), [ind], [i0]))
     today = datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0))
     tm = raw_mail("noon", date=local_date(today))
     md_put(w.t / "fd2", "1.t", tm)
@@ -22148,20 +22151,18 @@ def t_find_doveadm(w: World, check: Checks) -> None:
                    extra="My-Mail-ID: 3fa9c2e81b04\n")
     d2 = raw_mail("Invoice #4411", date="Date: Thu, 29 Oct 2026 17:40:00 +0100")
     d3 = raw_mail("other", date="Date: Fri, 30 Oct 2026 10:00:00 +0100")
+    md_put(t / "md", "1.d1", d1)
+    md_put(t / "md" / ".Mine.ich", "2.d2", d2)
+    md_put(t / "md" / ".Mine.ich", "3.d3", d3)
     dove_world(w, [("INBOX", bs_pdf, d1), ("Mine.ich", BS_TEXT, d2), ("Mine.ich", BS_TEXT, d3)])
     r = w.run("find", "invoice", "--folder:ICH", "--date:+2026-10-01")
     o = r.stdout.decode()
-    calls = dove_calls(w)
-    fetch = next((c for c in calls if "fetch" in c), list[str]())
-    check(f"find in your mailbox: ONE doveadm fetch -- its config, JSON, the fields, the folders from 'mailbox list' "
-          f"OR-ed, every filter's term [{fetch}]", calls[0][-2:] == ["mailbox", "list"] and fetch[:5] == [
-              "-c", f"{t}/dove.conf", "-f", "json", "fetch"] and fetch[5:] == [
-              FIND_FIELDS, "(", "mailbox", "Mine.ich", ")", "(", "SUBJECT", "invoice", "OR", "FROM", "invoice", "OR",
-              "TO", "invoice", "OR", "CC", "invoice", "OR", "BODY", "invoice", ")", "(", "SENTSINCE", "2026-09-30",
-              "OR", "SINCE", "2026-09-30", ")"] and "-u" not in fetch)
+    check(f"find in your mailbox: uses maildir-words.sqlite, no doveadm calls [{o!r}]",
+          r.returncode == 0 and ids_in(o) == [mail_id(d2)] and re.search(r"(?m)  Mine\.ich$", o) is not None
+          and "mailbox index, 1 candidates of 3 mails, indexed 3 new" in o
+          and (t / MAILDIR_WORDS).is_file() and not dove_calls(w))
     r = w.run("find", "--subject:invoice", "--date:+2026-10-01", "--folder:INBOX", "--folder:ICH")
-    check(f"find with --subject, --date and two --folder together: dovecot's OR inside its parentheses, so the "
-          f"query is taken (2.4 refuses a prefix OR) and both folders' invoices found [{r.stderr.decode().strip()}]",
+    check(f"find with --subject, --date and two --folder together: both folders' invoices found [{r.stdout.decode()!r}]",
           r.returncode == 0 and ids_in(r.stdout.decode()) == [mail_id(d2), "3fa9c2e81b04"])
     stub = [str(t / "doveadm"), "-f", "json", "fetch", "uid"]
     rcs = [subprocess.run([*stub, *q], capture_output=True, check=False) for q in (
@@ -22173,14 +22174,10 @@ def t_find_doveadm(w: World, check: Checks) -> None:
           f"[rc 75]; an infix OR in parentheses taken {[x.returncode for x in rcs]}",
           [x.returncode for x in rcs] == [75, 75, 75, 0]
           and all(b"Use parenthesis when mixing ANDs and ORs" in x.stderr for x in rcs[:3]))
-    check(f"find in your mailbox: Python judges what dovecot returns -- the other mail of the folder is dropped; "
-          f"the summary has doveadm's rc and the candidates [{o!r}]",
-          r.returncode == 0 and ids_in(o) == [mail_id(d2)] and re.search(r"(?m)  Mine\.ich$", o) is not None
-          and o.endswith("1 mail [doveadm rc 0, 2 candidates]\n"))
     o = w.run("find", "invoice").stdout.decode()
-    check(f"find in your mailbox: oldest first, the ID whole, the attachments from dovecot's BODYSTRUCTURE [{o!r}]",
+    check(f"find in your mailbox: oldest first, the ID whole, the attachments listed [{o!r}]",
           ids_in(o) == [mail_id(d2), "3fa9c2e81b04"] and re.search(
-              r"(?m)^3fa9c2e81b04  \d{4}-\d\d-\d\d \d\d:\d\d  a@x\.test +Your invoice 2026-10 +INBOX +\[1 attachment, 1K\]$",
+              r"(?m)^3fa9c2e81b04  \d{4}-\d\d-\d\d \d\d:\d\d  a@x\.test +Your invoice 2026-10 +INBOX +\[1 attachment, 12B\]$",
               o) is not None)
     names = [a.name for a in bs_atts(bs_pdf)], [a.name for a in atts_of(email.message_from_bytes(d1))]
     idx = [a.index for a in bs_atts(bs_pdf)], [a.index for a in atts_of(email.message_from_bytes(d1))]
@@ -22192,16 +22189,17 @@ def t_find_doveadm(w: World, check: Checks) -> None:
     got = [(a.name, a.index, a.size) for a in bs_atts(bs2)]
     check(f"BODYSTRUCTURE: an embedded image (inline, Content-ID) is no attachment; an RFC 2231 name decoded {got}",
           got == [("Grüße.pdf", 2, 600)])
-    n = len(dove_calls(w))
-    r = w.run("find", "--size:+10k", "--header:from:a@x", "--body:paid")
-    fetch = next((c for c in dove_calls(w)[n:] if "fetch" in c), list[str]())
-    check(f"find in your mailbox: --size is LARGER in bytes, --header:NAME:X the TEXT term X, --body:X the BODY term "
-          f"[{fetch[6:]}]", fetch[6:] == ["LARGER", "10240", "TEXT", "a@x", "BODY", "paid"])
+    c = load_config(str(w.conf))
+    d = dove_of(c, "", ["mailbox", "seen"])
     (t / "dove-garbage").write_text("")
-    r = w.run("find", "invoice")
+    err = ""
+    try:
+        doveadm(Out(quiet=True), d, "fetch", "uid", "all")
+    except Err as e:
+        err = f"{e.code} {e.text}"
     (t / "dove-garbage").unlink()
-    check(f"find when doveadm answers no JSON -- exit 2, its answer quoted [{r.stderr.decode().strip()}]",
-          r.returncode == 2 and b"ERROR 089" in r.stderr and b"Notice: this is no JSON" in r.stderr)
+    check(f"doveadm when it answers no JSON -- Err 089, its answer quoted [{err}]",
+          err.startswith("089 ") and "Notice: this is no JSON" in err)
     w.add_conf("[warn]\nLOCAL_MAILBOX_HOSTS = hub-x")
     r = w.run("save", "3fa9c2", str(t))
     check(f"save on a host without a dovecot mailbox -- exit 2, the hint: --in, or ssh to the mailbox host "
@@ -22232,31 +22230,43 @@ def t_find_doveadm(w: World, check: Checks) -> None:
           got.startswith("097 [mailhost] LOCAL_USER = nosuchuser9: no such user"))
     w.add_conf(f"[mailhost]\nLOCAL_USER = {pwd.getpwuid(os.getuid()).pw_name}")
     w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}\n[find]\nDOVEADM = {t}/doveadm -c {t}/missing.conf")
-    r = w.run("find", "invoice")
-    check(f"find before DOVEADM's config exists -- exit 2, it says so and points at --in [{r.stderr.decode().strip()}]",
-          r.returncode == 2 and b"ERROR 086" in r.stderr and f"{t}/missing.conf is not there yet".encode() in r.stderr
-          and f"meanwhile: --in {tilde(t / 'md')}".encode() in r.stderr and b"install" not in r.stderr)
+    c = load_config(str(w.conf))
+    err = ""
+    try:
+        dove_of(c, "", ["mailbox", "seen"])
+    except Err as e:
+        err = f"{e.code} {e.text}"
+    check(f"dove_of before DOVEADM's config exists -- Err 086, points at --in [{err}]",
+          err.startswith("086 ") and f"{t}/missing.conf is not there yet" in err
+          and f"meanwhile: --in {tilde(t / 'md')}" in err and "install" not in err)
     w.add_conf(f"[find]\nDOVEADM = {t}/doveadm -c {t}/dove.conf")
+    c = load_config(str(w.conf))
+    d = dove_of(c, "", ["mailbox", "seen"])
     (t / "dove-refuse").write_text("")
-    r = w.run("find", "invoice")
+    err = ""
+    try:
+        doveadm(Out(quiet=True), d, "fetch", "uid", "all")
+    except Err as e:
+        err = f"{e.code} {e.text}"
     (t / "dove-refuse").unlink()
-    check(f"find when doveadm refuses -- exit 2, its rc and its last line [{r.stderr.decode().strip()}]",
-          r.returncode == 2 and b"ERROR 088" in r.stderr and b"doveadm refused [rc 89]: doveadm(me): Fatal: Error in "
-          b"configuration file: ssl_ca: Can't open file" in r.stderr
-          and f"-- meanwhile: --in {tilde(t / 'md')}".encode() in r.stderr
-          and b"needs a config" not in r.stderr
-          and b"install" not in r.stderr)
+    check(f"doveadm when it refuses -- Err 088, its rc and its last line [{err}]",
+          err.startswith("088 ") and "doveadm refused [rc 89]: doveadm(me): Fatal: Error in configuration file: "
+          "ssl_ca: Can't open file" in err and f"-- meanwhile: --in {tilde(t / 'md')}" in err
+          and "needs a config" not in err and "install" not in err)
+    err = ""
+    try:
+        dove_of(c, "archive", ["show", "3fa9c2e81b04:archive"])
+    except Err as e:
+        err = f"{e.code} {e.text}"
+    check(f"dove_of archive without an archive account -- Err 087, the archive's files named instead [{err}]",
+          err.startswith("087 ") and f"--in {t}/arch" in err)
+    md_put(t / "arch" / ".INCOMING", "1.d1", d1)
+    md_put(t / "arch" / ".OUTGOING", "2.d2", d2)
     r = w.run("show", "3fa9c2e81b04:archive")
-    check("show <ID>:archive without an archive account -- exit 2, the archive's files named instead",
-          r.returncode == 2 and b"ERROR 087" in r.stderr and f"--in {t}/arch".encode() in r.stderr)
-    w.add_conf(f"[account:archive]\nDOVECOT_MAIL = maildir:{t}/arch")
-    n = len(dove_calls(w))
-    r = w.run("show", "3fa9c2e81b04:archive")
-    fetch = next((c for c in dove_calls(w)[n:] if "fetch" in c), list[str]())
-    check(f"show <ID>:archive: doveadm with the archive account's mail_location, no -u; keyed <ID>:archive "
-          f"[{fetch[:6]}] [{r.stdout.decode()[:40]!r}]",
-          r.returncode == 0 and fetch[:4] == ["-c", f"{t}/dove.conf", "-o", f"mail_location=maildir:{t}/arch"]
-          and "-u" not in fetch and r.stdout.decode().startswith("ID:      3fa9c2e81b04:archive"))
+    check(f"show <ID>:archive: looked up in archive-words.sqlite, keyed <ID>:archive, no doveadm calls "
+          f"[{r.stdout.decode()[:45]!r}]",
+          r.returncode == 0 and r.stdout.decode().startswith("ID:      3fa9c2e81b04:archive  (INCOMING)\n")
+          and (t / ARCHIVE_WORDS).is_file())
 
 
 def t_find_archive(w: World, check: Checks) -> None:
@@ -22329,6 +22339,14 @@ def t_find_archive(w: World, check: Checks) -> None:
         w.add_conf(f"[mailhost]\nLOCAL_USER = {pwd.getpwuid(os.getuid()).pw_name}")
         check(f"find --in archive as another user than LOCAL_USER: ERROR 300, no index of theirs made "
               f"[{r.stderr.decode().strip()[:120]}]", r.returncode == 2 and b"ERROR 300" in r.stderr)
+    # schema upgrade: an older index (user_version 0, no mid column) is rebuilt cleanly to INDEX_VERSION
+    db = sqlite3.connect(t / ARCHIVE_WORDS)
+    db.execute("PRAGMA user_version = 0")
+    db.commit()
+    db.close()
+    rc, ids, said = find("invoice")
+    check(f"find --in archive: older index schema version rebuilt cleanly [{rc} {said!r}]",
+          rc == 0 and mail_id(inv) in ids and "indexed " in said)
 
 
 def t_find_cli(w: World, check: Checks) -> None:
@@ -22417,27 +22435,33 @@ def t_show(w: World, check: Checks) -> None:
     o = w.run("show", "3fa9", "--in", str(md), "--folder:ich", "-R").stdout.decode()
     check(f"show --folder:X -R: that folder and its subfolders [{o[:40]!r}]",
           o.startswith(f"ID:      3fa9c2771100:{tm}  (Mine.ich)\n"))
-    d4 = raw_mail("stamped twin", extra="My-Mail-ID: 3fa9c2771100\n")
+    d1 = raw_mail("stamped", extra="My-Mail-ID: 3fa9c2e81b04\n")
     d2 = raw_mail("unstamped", mid="unstamped-one")
-    dove_world(w, [("INBOX", BS_TEXT, raw_mail("stamped", extra="My-Mail-ID: 3fa9c2e81b04\n")),
-                   ("Mine.ich", BS_TEXT, d2), ("Mine.ich", BS_TEXT, d4)])
-    i2 = mail_id(d2)
+    d4 = raw_mail("stamped twin", extra="My-Mail-ID: 3fa9c2771100\n")
+    d5 = raw_mail("headerless body", "unique body without message-id\n", mid="-")
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    md_put(w.t / "md", "1.d1", d1)
+    md_put(w.t / "md" / ".Mine.ich", "2.d2", d2)
+    md_put(w.t / "md" / ".Mine.ich", "3.d4", d4)
+    md_put(w.t / "md" / ".Mine.ich", "4.d5", d5)
+    i2, i5 = mail_id(d2), mail_id(d5)
     r = w.run("show", i2[:6])
-    calls = dove_calls(w)
-    check(f"show in your mailbox: step 1 asks for My-Mail-ID, step 2 hashes the Message-IDs of the rest in one fetch; "
-          f"an unstamped mail found so [{calls}]", r.returncode == 0 and r.stdout.decode().startswith(f"ID:      {i2}  (Mine.ich)\n")
-          and any(c[-3:] == ["HEADER", "My-Mail-ID", i2[:6]] for c in calls)
-          and any("mailbox-guid uid hdr.my-mail-id hdr.message-id" in c and c[-1] == "all" for c in calls))
+    check(f"show in your mailbox: unstamped mail found via maildir-words.sqlite mid index [{r.stdout.decode()[:50]!r}]",
+          r.returncode == 0 and r.stdout.decode().startswith(f"ID:      {i2}  (Mine.ich)\n")
+          and (w.t / MAILDIR_WORDS).is_file())
+    r = w.run("show", i5[:6])
+    check(f"show in your mailbox: unstamped mail without Message-ID found via index [{r.stdout.decode()[:50]!r}]",
+          r.returncode == 0 and r.stdout.decode().startswith(f"ID:      {i5}  (Mine.ich)\n")
+          and "unique body without message-id" in r.stdout.decode())
     r = w.run("show", "3fa9c2")
     check(f"show in your mailbox: two stamped IDs sharing the prefix -- the candidates [{r.stderr.decode().strip()}]",
           r.returncode == 2 and b"'3fa9c2' is 2 mails" in r.stderr and b"(Mine.ich)" in r.stderr)
-    w.add_conf(f"[account:archive]\nDOVECOT_MAIL = maildir:{w.t}/arch")
-    n = len(dove_calls(w))
+    md_put(w.t / "arch" / ".INCOMING", "1.d1", d1)
+    md_put(w.t / "arch" / ".OUTGOING", "2.d2", d2)
     r = w.run("show", f"{i2[:6]}:archive")
-    check(f"show <ID>:archive -- through doveadm with the archive's mail_location, keyed <ID>:archive "
-          f"[{r.stdout.decode()[:40]!r}]", r.returncode == 0
-          and r.stdout.decode().startswith(f"ID:      {i2}:archive  (Mine.ich)\n")
-          and all(c[2:4] == ["-o", f"mail_location=maildir:{w.t}/arch"] for c in dove_calls(w)[n:]))
+    check(f"show <ID>:archive -- through archive-words.sqlite mid index, keyed <ID>:archive "
+          f"[{r.stdout.decode()[:45]!r}]", r.returncode == 0
+          and r.stdout.decode().startswith(f"ID:      {i2}:archive  (OUTGOING)\n"))
 
 
 def t_save(w: World, check: Checks) -> None:
@@ -22557,9 +22581,8 @@ def t_find_bounce(w: World, check: Checks) -> None:
     t = w.t
     pdf = b"%PDF-FAKE Rechnung 4411\n"
     b1 = bounce_mail("b0b0b0b0b0b0", pdf)
-    wrong = BS_BOUNCE.replace('"invoice.pdf"', '"other.pdf"')  # a BODYSTRUCTURE the mail does not agree with
-    b2 = bounce_mail("b2b2b2b2b2b2", pdf)
-    dove_world(w, [("INBOX", BS_BOUNCE, b1), ("INBOX", wrong, b2)])
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    md_put(t / "md", "1.b1", b1)
     got = [a.index for a in bs_atts(BS_BOUNCE)], [a.index for a in atts_of(email.message_from_bytes(b1))]
     check(f"a bounce: BODYSTRUCTURE and the parsed mail put its attachment at the same place -- a delivery-status "
           f"part is ONE part {got}", got == ([2], [2]))
@@ -22571,14 +22594,6 @@ def t_find_bounce(w: World, check: Checks) -> None:
     r = w.run("save", "b0b0", str(d))
     check(f"save from your mailbox: the attachment after a delivery-status part holds its own bytes "
           f"[{r.stdout.decode()!r}]", r.returncode == 0 and (d / "invoice.pdf").read_bytes() == pdf)
-    r = w.run("save", "b2b2", str(d))
-    check(f"save: an attachment the mail does not have where BODYSTRUCTURE says -- exit 2, nothing written, never "
-          f"another part's bytes [{r.stderr.decode().strip()}]", r.returncode == 2 and b"ERROR 096" in r.stderr
-          and sorted(p.name for p in d.iterdir()) == ["invoice.pdf"])
-    r = w.run("find", "--attachment:::4411")
-    said = r.stdout.decode().splitlines()[-1] if r.stdout else ""
-    check(f"find: such an attachment is counted as not read, never quietly no match [{said!r}]",
-          said.endswith("content not read in 1: 1 not found in the mail]"))
     md = t / "bm"
     md_put(md, "1.b", b1)
     d2 = t / "dl2"
@@ -22597,9 +22612,8 @@ def t_find_8bit(w: World, check: Checks) -> None:
     i8 = mail_id(m8)
     md = t / "m8"
     md_put(md, "1.m8", m8)
-    bs8 = (f'({BS_TEXT})("application" "pdf" ("name" "Rechnung_für.pdf") NIL NIL "base64" 16 NIL ("attachment" '
-           '("filename" "Rechnung_für.pdf")) NIL NIL) "mixed" ("boundary" "XX") NIL NIL NIL')
-    dove_world(w, [("INBOX", bs8, m8)])
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    md_put(t / "md", "1.m8", m8)
     for scope in (["--in", str(md)], []):
         where = "--in" if scope else "your mailbox"
         got = [ids_in(w.run("find", *a, *scope).stdout.decode()) for a in
@@ -24601,6 +24615,17 @@ def t_mailbox_seen_rm(w: World, check: Checks) -> None:
     w.add_conf("[warn]\nLOCAL_MAILBOX_HOSTS = elsewhere")
     r = w.run("mailbox", "rm", "ai", mid)
     check("other host refused", r.returncode == 2 and b"no mailbox" in r.stderr)
+    # dove_ids batches mails with neither My-Mail-ID nor Message-ID instead of one doveadm call per UID
+    nm1 = raw_mail("no-id-1", "body 1\n", mid="-")
+    nm2 = raw_mail("no-id-2", "body 2\n", mid="-")
+    nm3 = raw_mail("no-id-3", "body 3\n", mid="-")
+    dove_world(w, [("ai", BS_TEXT, nm1), ("ai", BS_TEXT, nm2), ("ai", BS_TEXT, nm3)])
+    n = len(dove_calls(w))
+    r = w.run("mailbox", "seen", "ai", mail_id(nm2))
+    fetches = [c for c in dove_calls(w)[n:] if "fetch" in c and any("text" in a for a in c)]
+    check(f"dove_ids: 3 no-Message-ID mails fetched in ONE batched doveadm call, not 3 [rc {r.returncode}] "
+          f"[{len(fetches)} fetch(es)]",
+          r.returncode == 0 and len(fetches) == 1 and f"seen in ai: {mail_id(nm2)}" in r.stdout.decode())
 
 
 def t_mailbox_seen_expunged(w: World, check: Checks) -> None:
@@ -24764,12 +24789,14 @@ def t_find_folder_exact(w: World, check: Checks) -> None:
     r = w.run("find", "--folder:i/", "--in", str(md))
     check(f"find --folder:X/ no folder's full name is -- exit 2, ERROR 205 saying so [{r.stderr.decode().strip()}]",
           r.returncode == 2 and b"ERROR 205" in r.stderr and b"--folder:i/: no folder's full name is i [6 folders]" in r.stderr)
-    dove_world(w, [("ai", BS_TEXT, raw_mail("ai")), ("mail", BS_TEXT, raw_mail("mail")),
-                   ("Mine.ai", BS_TEXT, raw_mail("mineai"))])
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    md_put(w.t / "md", "0.in", raw_mail("inbox"))
+    md_put(w.t / "md" / ".ai", "1.a", raw_mail("ai"))
+    md_put(w.t / "md" / ".mail", "2.m", raw_mail("mail"))
+    md_put(w.t / "md" / ".Mine.ai", "3.ma", raw_mail("mineai"))
     r = w.run("find", "--folder:Mine/ai/")
-    fetch = next((c for c in dove_calls(w) if "fetch" in c), list[str]())
-    check(f"find --folder:Mine/ai/ in your mailbox: dovecot's 'Mine.ai' asked, alone [{fetch[6:]}]",
-          r.returncode == 0 and fetch[6:] == ["(", "mailbox", "Mine.ai", ")"] and ids_in(r.stdout.decode()) == [ids["mineai"]])
+    check(f"find --folder:Mine/ai/ in your mailbox: Mine.ai alone [{r.stdout.decode()!r}]",
+          r.returncode == 0 and ids_in(r.stdout.decode()) == [ids["mineai"]])
 
 
 def run_tty(w: World, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
