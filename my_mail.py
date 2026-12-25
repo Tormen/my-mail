@@ -3994,8 +3994,144 @@ def triage_row(x: Look) -> Piece:
     return Piece("triage", "WARN", f"{text} -- over PASS_BUDGET; most: " + ", ".join(f"{s} {n}" for s, n in top))
 
 
+SCAN_UNTIL: Final = ".scan-until"
+SCAN_UNTIL_MAX: Final = 64  # bytes: Unix seconds plus optional trailing newline
+
+
+def copy_enabled(c: Config) -> bool:
+    """True when [mailhost] COPY_FROM and COPY_TO_FOLDER are both configured."""
+    return bool(address_of(c.get("mailhost", "COPY_FROM")) and c.get("mailhost", "COPY_TO_FOLDER"))
+
+
+def copy_scan_until_read(folder: Path, uid: int) -> tuple[Level, str]:
+    """Read FOLDER/.scan-until as the delivery user without following symlinks.
+    Returns ('ok', '<unix_seconds>') or ('FAIL', '<reason>') with no file content echoed."""
+    path = folder / SCAN_UNTIL
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(folder, dir_flags)
+    except FileNotFoundError:
+        return "FAIL", f"{SCAN_UNTIL} missing: folder does not exist [{folder}]"
+    except OSError as e:
+        if e.errno == errno.ELOOP or (e.errno == errno.ENOTDIR and os.path.islink(folder)):
+            return "FAIL", f"COPY_TO_FOLDER is a symlink [{folder}]"
+        if e.errno == errno.ENOTDIR:
+            return "FAIL", f"COPY_TO_FOLDER is not a directory [{folder}]"
+        return "FAIL", f"COPY_TO_FOLDER unreadable ({e.strerror or e}) [{folder}]"
+    try:
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode):
+            return "FAIL", f"COPY_TO_FOLDER is not a directory [{folder}]"
+        if dst.st_uid != uid:
+            return "FAIL", f"COPY_TO_FOLDER owned by uid {dst.st_uid}, expected {uid} [{folder}]"
+        if stat.S_IMODE(dst.st_mode) & 0o077 != 0:
+            return "FAIL", f"COPY_TO_FOLDER is not private (mode {stat.S_IMODE(dst.st_mode):04o}) [{folder}]"
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(SCAN_UNTIL, file_flags, dir_fd=dfd)
+        except FileNotFoundError:
+            return "FAIL", f"{SCAN_UNTIL} missing [{path}]"
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                return "FAIL", f"{SCAN_UNTIL} is a symlink [{path}]"
+            return "FAIL", f"{SCAN_UNTIL} unreadable ({e.strerror or e}) [{path}]"
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return "FAIL", f"{SCAN_UNTIL} is not a regular file [{path}]"
+            if st.st_uid != uid:
+                return "FAIL", f"{SCAN_UNTIL} owned by uid {st.st_uid}, expected {uid} [{path}]"
+            if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+                return "FAIL", f"{SCAN_UNTIL} is not private (mode {stat.S_IMODE(st.st_mode):04o}) [{path}]"
+            if st.st_size > SCAN_UNTIL_MAX:
+                return "FAIL", f"{SCAN_UNTIL} too large ({st.st_size} bytes, max {SCAN_UNTIL_MAX}) [{path}]"
+            chunks: list[bytes] = []
+            got = 0
+            while got <= SCAN_UNTIL_MAX:
+                part = os.read(fd, SCAN_UNTIL_MAX + 1 - got)
+                if not part:
+                    break
+                chunks.append(part)
+                got += len(part)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+    if len(raw) > SCAN_UNTIL_MAX:
+        return "FAIL", f"{SCAN_UNTIL} too large (>{SCAN_UNTIL_MAX} bytes) [{path}]"
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return "FAIL", f"{SCAN_UNTIL} invalid (expected Unix seconds) [{path}]"
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not re.fullmatch(r"[1-9]\d{0,10}", text):
+        return "FAIL", f"{SCAN_UNTIL} invalid (expected Unix seconds) [{path}]"
+    return "ok", text
+
+
+def copy_consumer_row(x: Look) -> Piece:
+    """Warn when a delivery observer stops completing scans: check COPY_TO_FOLDER/.scan-until
+    as the delivery user (as_user) without following symlinks. Missing, invalid, non-private,
+    oversize or expired means FAIL; disabled when copying is off. A non-root caller other than
+    LOCAL_USER raises CannotCheck so `status` shows watch's last verdict."""
+    if not copy_enabled(x.c):
+        return Piece("copy-consumer", "ok", "copying disabled")
+    user = x.c.get("mailhost", "LOCAL_USER")
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return Piece("copy-consumer", "FAIL", f"[mailhost] LOCAL_USER = {user}: no such user on {hostname_short()}")
+    folder = user_path(x.c, "mailhost", "COPY_TO_FOLDER")
+    path = folder / SCAN_UNTIL
+    rfd, wfd = os.pipe()
+    try:
+        def work() -> None:
+            lv, detail = copy_scan_until_read(folder, pw.pw_uid)
+            msg = f"{lv}\n{detail}".encode("utf-8")
+            view = memoryview(msg)
+            while view:
+                written = os.write(wfd, view)
+                view = view[written:]
+        try:
+            as_user(pw, work)
+        finally:
+            os.close(wfd)
+        with os.fdopen(rfd, "rb") as fh:
+            rfd = -1
+            raw = fh.read(4096)
+    except PermissionError:
+        try:
+            caller = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            caller = f"uid {os.getuid()}"
+        raise CannotCheck(f"as {caller}, checking {pw.pw_name}'s {path} needs root") from None
+    except OSError as e:
+        return Piece("copy-consumer", "FAIL", f"{SCAN_UNTIL} check failed ({e.strerror or e}) [{path}]")
+    finally:
+        if rfd >= 0:
+            os.close(rfd)
+    parts = raw.decode("utf-8", errors="replace").split("\n", 1)
+    if len(parts) != 2 or parts[0] not in ("ok", "FAIL"):
+        return Piece("copy-consumer", "FAIL", f"{SCAN_UNTIL} check returned no verdict [{path}]")
+    lv, detail = parts
+    if lv != "ok":
+        return Piece("copy-consumer", "FAIL", detail)
+    until = int(detail)
+    if x.now > until:
+        return Piece("copy-consumer", "FAIL",
+                     f"scan overdue by {age(x.now - until)} (until {clock(until, x.now)}) [{path}]")
+    return Piece("copy-consumer", "ok",
+                 f"scan valid until {clock(until, x.now)} ({age(until - x.now)} left) [{path}]")
+
+
 def mailbox_host(c: Config) -> bool:
     return is_mailbox_host(c)
+
+
+def copy_consumer_here(c: Config) -> bool:
+    return mailbox_host(c) and copy_enabled(c)
 
 
 ROWS: Final[list[Row]] = [
@@ -4019,6 +4155,7 @@ ROWS: Final[list[Row]] = [
     Row("space", space_row, mailbox_host, alerts_always),
     Row("logs", logs_row, mailbox_host, alerts_always),
     Row("triage", triage_row, mailbox_host, alerts_never),
+    Row("copy-consumer", copy_consumer_row, copy_consumer_here, alerts_always),
 ]
 
 
@@ -5120,10 +5257,9 @@ def copy_notice(c: Config, account: str, raw: bytes) -> None:
     exclusive rename + F_FULLFSYNC folder) into the 0700 COPY_TO_FOLDER under a unique
     header-independent name ending in the fetch account's 16-hex mark or 'none'; any
     deposit or post-rename folder sync failure defers delivery with EX_TEMPFAIL (75)."""
-    want_from = address_of(c.get("mailhost", "COPY_FROM")).lower()
-    raw_folder = c.get("mailhost", "COPY_TO_FOLDER")
-    if not want_from or not raw_folder:
+    if not copy_enabled(c):
         return
+    want_from = address_of(c.get("mailhost", "COPY_FROM")).lower()
     folder = user_path(c, "mailhost", "COPY_TO_FOLDER")
     marks = copy_fetched_marks(c, want_from)
     if copy_matches_from(raw, want_from):
@@ -17479,6 +17615,224 @@ def t_copy_notice(w: World, check: Checks) -> None:
           and w.read("mda.out") == mda_before)
 
 
+def t_copy_consumer(w: World, check: Checks) -> None:
+    """Design 5883eb unit 8: watch's independent copy_consumer_row check on .scan-until."""
+    conf = mailhost_world(w)
+    install_mailhost(conf(), Install(Out(), True, []))
+    t = w.t
+    inbox = t / "obs-inbox"
+    scan = inbox / SCAN_UNTIL
+    base_text = w.conf.read_text()
+
+    def write_scan(data: bytes, mode: int = 0o600) -> None:
+        if scan.is_symlink() or scan.is_file():
+            scan.unlink()
+        elif scan.is_dir():
+            shutil.rmtree(scan)
+        scan.write_bytes(data)
+        scan.chmod(mode)
+
+    def look(now: int) -> Piece:
+        c = load_config(str(w.conf))
+        return copy_consumer_row(Look(c, Out(quiet=True), now, 0, {}))
+
+    # 1. Disabled when copying is off (both empty, one empty, or not on mailbox host)
+    r_off = w.run("status")
+    c_off = load_config(str(w.conf))
+    p_off = copy_consumer_row(Look(c_off, Out(quiet=True), int(time.time()), 0, {}))
+    check(f"copy_consumer disabled by default: absent from status, direct call ok [{p_off.level} {p_off.text}]",
+          not copy_consumer_here(c_off) and b"copy-consumer" not in r_off.stdout
+          and p_off.level == "ok" and "disabled" in p_off.text)
+    w.conf.write_text(base_text + "\n[mailhost]\nCOPY_FROM = notices@example.test\nCOPY_TO_FOLDER =\n")
+    check("copy_consumer with COPY_TO_FOLDER empty: disabled",
+          not copy_consumer_here(load_config(str(w.conf))) and b"copy-consumer" not in w.run("status").stdout)
+    w.conf.write_text(base_text + f"\n[mailhost]\nCOPY_FROM =\nCOPY_TO_FOLDER = {inbox}\n")
+    check("copy_consumer with COPY_FROM empty: disabled",
+          not copy_consumer_here(load_config(str(w.conf))) and b"copy-consumer" not in w.run("status").stdout)
+    w.conf.write_text(base_text + f"\n[warn]\nLOCAL_MAILBOX_HOSTS =\n[mailhost]\nCOPY_FROM = notices@example.test\nCOPY_TO_FOLDER = {inbox}\n")
+    check("copy_consumer off mailbox host: disabled", not copy_consumer_here(load_config(str(w.conf))))
+
+    # Enable copying on mailbox host
+    enabled_conf = base_text + f"\n[mailhost]\nCOPY_FROM = notices@example.test\nCOPY_TO_FOLDER = {inbox}\n"
+    w.conf.write_text(enabled_conf)
+    now = int(time.time())
+
+    # 2. Missing folder and missing .scan-until -> FAIL
+    p = look(now)
+    check(f"copy_consumer missing folder: FAIL [{p.level} {p.text}]", p.level == "FAIL" and "missing" in p.text)
+    inbox.mkdir(mode=0o700)
+    inbox.chmod(0o700)
+    p = look(now)
+    check(f"copy_consumer missing .scan-until: FAIL [{p.level} {p.text}]", p.level == "FAIL" and "missing" in p.text)
+
+    # 3. Valid .scan-until (fresh and boundary) -> ok
+    write_scan(f"{now + 180}\n".encode())
+    p = look(now)
+    check(f"copy_consumer valid .scan-until: ok with remaining time [{p.level} {p.text}]",
+          p.level == "ok" and "valid until" in p.text and "3m left" in p.text)
+    write_scan(f"{now}".encode())
+    p = look(now)
+    check(f"copy_consumer exact deadline (now == until): ok [{p.level} {p.text}]", p.level == "ok")
+
+    # 4. Stalled / expired .scan-until -> FAIL
+    write_scan(f"{now - 125}\n".encode())
+    p = look(now)
+    check(f"copy_consumer stalled/expired .scan-until: FAIL with overdue age [{p.level} {p.text}]",
+          p.level == "FAIL" and "overdue by 2m" in p.text)
+
+    # 5. Invalid, oversize, non-private, non-regular and symlinked records -> FAIL (no content leaked)
+    for label, payload in (
+        ("empty", b""),
+        ("garbage", f"not-a-timestamp {SENTINEL}\n".encode()),
+        ("zero", b"0\n"),
+        ("negative", b"-100\n"),
+        ("float", f"{now + 180}.5\n".encode()),
+        ("multi-line", f"{now + 180}\n{now + 180}\n".encode()),
+        ("binary", b"\xff\xfe\x00\n"),
+        ("oversize", b"1" * (SCAN_UNTIL_MAX + 20)),
+    ):
+        write_scan(payload)
+        p = look(now)
+        check(f"copy_consumer {label} .scan-until: FAIL, no content echoed [{p.level} {p.text}]",
+              p.level == "FAIL" and SENTINEL not in p.text)
+    write_scan(f"{now + 180}\n".encode(), mode=0o644)
+    p = look(now)
+    check(f"copy_consumer non-private .scan-until (0644): FAIL [{p.level} {p.text}]",
+          p.level == "FAIL" and "not private" in p.text)
+    write_scan(f"{now + 180}\n".encode(), mode=0o600)
+    inbox.chmod(0o755)
+    p = look(now)
+    check(f"copy_consumer non-private folder (0755): FAIL [{p.level} {p.text}]",
+          p.level == "FAIL" and "not private" in p.text)
+    inbox.chmod(0o700)
+    scan.unlink()
+    scan.mkdir(mode=0o700)
+    p = look(now)
+    check(f"copy_consumer directory .scan-until: FAIL [{p.level} {p.text}]",
+          p.level == "FAIL" and "not a regular file" in p.text)
+    scan.rmdir()
+    os.mkfifo(scan, 0o600)
+    p = look(now)
+    check(f"copy_consumer FIFO .scan-until: FAIL without blocking [{p.level} {p.text}]",
+          p.level == "FAIL" and "not a regular file" in p.text)
+    scan.unlink()
+    real_target = t / "real-scan-until"
+    real_target.write_text(f"{now + 600}\n")
+    real_target.chmod(0o600)
+    scan.symlink_to(real_target)
+    p = look(now)
+    check(f"copy_consumer symlinked .scan-until: FAIL [{p.level} {p.text}]",
+          p.level == "FAIL" and "symlink" in p.text)
+    scan.unlink()
+    write_scan(f"{now + 600}\n".encode())
+    link_dir = t / "obs-inbox-link"
+    link_dir.symlink_to(inbox)
+    w.conf.write_text(base_text + f"\n[mailhost]\nCOPY_FROM = notices@example.test\nCOPY_TO_FOLDER = {link_dir}\n")
+    p = look(now)
+    check(f"copy_consumer symlinked COPY_TO_FOLDER: FAIL [{p.level} {p.text}]",
+          p.level == "FAIL" and "symlink" in p.text)
+    w.conf.write_text(enabled_conf)
+
+    # 6. Stopped watcher alerting through test sink + recovery + daily reminder + triage pairing
+    # Healthy baseline first (nobody runs status)
+    write_scan(f"{int(time.time()) + 300}\n".encode())
+    r0 = w.run("watch")
+    check(f"copy_consumer watch healthy baseline: rc 0, no copy-consumer alert [{r0.returncode}]",
+          r0.returncode == 0 and b"copy-consumer   ok" in r0.stdout and "copy-consumer" not in w.read("sink"))
+    # Watcher stops: .scan-until expires -> 1st watch run waits for WATCH_AGREE, 2nd sends actual warning to sink + Mine
+    write_scan(f"{int(time.time()) - 600}\n".encode())
+    w.run("watch")
+    check("copy_consumer stopped watcher, 1st run: waits for WATCH_AGREE (no mail yet)",
+          "copy-consumer FAIL" not in w.read("sink"))
+    w.run("watch")
+    sink_text = w.read("sink")
+    mine_texts = [f.read_text() for f in w.files("md/.Mine/new")]
+    check(f"copy_consumer stopped watcher, 2nd run (nobody ran status): FAIL warning sent through test sink and Mine",
+          "Subject: my-mail: copy-consumer FAIL -- scan overdue" in sink_text
+          and any("my-mail: copy-consumer FAIL -- scan overdue" in m for m in mine_texts))
+    w.run("watch")
+    check("copy_consumer stopped watcher, 3rd run: no duplicate alert",
+          sink_text.count("Subject: my-mail: copy-consumer FAIL") == w.read("sink").count("Subject: my-mail: copy-consumer FAIL") == 1)
+    # Daily reminder via watch_step + triage_rules pairing
+    st_rem = WatchState()
+    f_piece = Piece("copy-consumer", "FAIL", "scan overdue by 10m")
+    ok_piece = Piece("copy-consumer", "ok", "scan valid until 12:00 (3m left)")
+    watch_step(st_rem, [(f_piece, True)], 1_000_000)
+    a_fail = watch_step(st_rem, [(f_piece, True)], 1_000_060)
+    a_rem = watch_step(st_rem, [(f_piece, True)], 1_000_060 + DAY)
+    watch_step(st_rem, [(ok_piece, True)], 1_000_120 + DAY)
+    a_ok = watch_step(st_rem, [(ok_piece, True)], 1_000_180 + DAY)
+    v_prob = tr.decide(tr.WarnMail("k1", "hub", a_fail[0].subject, True, 1_000_060), tr.Known(), tr.S)
+    v_rec = tr.decide(tr.WarnMail("k2", "hub", a_ok[0].subject, True, 1_000_180 + DAY),
+                      tr.Known((tr.Held("k1", "hub", a_fail[0].subject, "R004", 0, 2_000_000, v_prob.problem),)), tr.S)
+    check("copy_consumer confirmation, daily reminder, recovery and triage pairing",
+          len(a_fail) == 1 and len(a_rem) == 1 and "copy-consumer still FAIL since" in a_rem[0].subject
+          and len(a_ok) == 1 and "copy-consumer ok again [FAIL" in a_ok[0].subject
+          and (v_prob.kind, v_prob.code) == ("HOLD", "R004")
+          and (v_rec.kind, v_rec.code, v_rec.acks) == ("ACK", "R005", ("k1",)))
+    # Recovery end-to-end through watch -> 'ok again' warning in test sink + status ok
+    write_scan(f"{int(time.time()) + 300}\n".encode())
+    w.run("watch")
+    w.run("watch")
+    r_rec = w.run("status")
+    check("copy_consumer recovery through watch: 'ok again' sent to sink and status shows ok",
+          "Subject: my-mail: copy-consumer ok again [FAIL" in w.read("sink")
+          and re.search(r"(?m)^copy-consumer +ok +scan valid until ", r_rec.stdout.decode()) is not None)
+
+    # 7. Privileged as_user check (child process mocking root -> forks & drops to LOCAL_USER; other non-root -> CannotCheck)
+    calls = t / "as-user-calls"
+    code = (
+        "import json, os, pwd, sys, time\n"
+        f"sys.path[:0] = [{str(Path(__file__).resolve().parent)!r}]\n"
+        "import my_mail as m\n"
+        f"log = {str(calls)!r}\n"
+        "def rec(name):\n"
+        "    def f(arg):\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(json.dumps([name, arg]) + '\\n')\n"
+        "    return f\n"
+        "real = os.getuid()\n"
+        "pw = pwd.getpwuid(real)\n"
+        f"c = m.load_config({str(w.conf)!r})\n"
+        "os.geteuid = lambda: 0\n"
+        "os.getuid = lambda: real + 4242\n"
+        "os.setgroups, os.setgid, os.setuid = rec('setgroups'), rec('setgid'), rec('setuid')\n"
+        "now = int(time.time())\n"
+        f"scan = m.Path({str(scan)!r})\n"
+        "scan.write_text(f'{now + 300}\\n'); scan.chmod(0o600)\n"
+        "p_ok = m.copy_consumer_row(m.Look(c, m.Out(quiet=True), now, 0, {}))\n"
+        "scan.write_text(f'{now - 90}\\n'); scan.chmod(0o600)\n"
+        "p_exp = m.copy_consumer_row(m.Look(c, m.Out(quiet=True), now, 0, {}))\n"
+        "scan.unlink()\n"
+        f"scan.symlink_to({str(real_target)!r})\n"
+        "p_sym = m.copy_consumer_row(m.Look(c, m.Out(quiet=True), now, 0, {}))\n"
+        "scan.unlink()\n"
+        "os.geteuid = lambda: real + 4242\n"
+        "try:\n"
+        "    m.copy_consumer_row(m.Look(c, m.Out(quiet=True), now, 0, {}))\n"
+        "    cannot = 'no'\n"
+        "except m.CannotCheck as e:\n"
+        "    cannot = str(e)\n"
+        "print(json.dumps([[p_ok.level, p_ok.text], [p_exp.level, p_exp.text], [p_sym.level, p_sym.text], cannot]))\n"
+    )
+    pr = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, check=False, timeout=60)
+    res: list[object] = json.loads(pr.stdout or b"[]") if pr.returncode == 0 else []
+    seen = [json.loads(x) for x in calls.read_text().splitlines()] if calls.is_file() else []
+    pw = pwd.getpwuid(os.getuid())
+    check(f"copy_consumer as_user privileged check: forks and drops setgroups->setgid->setuid as LOCAL_USER "
+          f"for ok/expired/symlink [{pr.returncode} {[x[0] for x in seen]} {res[:3]}]",
+          pr.returncode == 0 and len(res) == 4
+          and [x[0] for x in seen] == ["setgroups", "setgid", "setuid"] * 3
+          and all(x[1] == pw.pw_gid for x in seen if x[0] == "setgid")
+          and all(x[1] == pw.pw_uid for x in seen if x[0] == "setuid")
+          and all(pw.pw_gid in x[1] for x in seen if x[0] == "setgroups")
+          and isinstance(res[0], list) and res[0][0] == "ok" and "valid until" in str(res[0][1])
+          and isinstance(res[1], list) and res[1][0] == "FAIL" and "overdue" in str(res[1][1])
+          and isinstance(res[2], list) and res[2][0] == "FAIL" and "symlink" in str(res[2][1]))
+    check(f"copy_consumer non-root other user: raises CannotCheck [{res[3:]!r}]",
+          len(res) == 4 and isinstance(res[3], str) and "needs root" in res[3])
+
+
 def warning(host: str, subject: str, proven: bool = True, queued: str = "", extra: str = "") -> bytes:
     """A warning as getmail receives it from mailbox.org, after the relay."""
     ar = f"Authentication-Results: {'mx.test' if proven else 'evil.test'}; dkim=pass header.d=site.test\n"
@@ -28934,7 +29288,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
 
 
 TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
-                "probe", "test_mail", "local", "deliver", "copy_notice", "identity", "dns", "dns_return", "dns_later", "install",
+                "probe", "test_mail", "local", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",

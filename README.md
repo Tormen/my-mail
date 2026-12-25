@@ -275,7 +275,8 @@ instead of bouncing it.
   existing parent) under a unique header-independent name ending in the
   account's 16-hex mark (or `none` for non-fetch/local delivery); any copy or
   post-rename folder sync failure defers delivery with exit 75 (ERROR 363)
-  before the MDA. Every failure exits 75:
+  before the MDA. While copying is enabled, `watch` and `status` also check
+  `.scan-until` in `COPY_TO_FOLDER` (`copy-consumer`, MONITORING). Every failure exits 75:
   postfix keeps the mail queued, getmail keeps it on the server, and the
   failure's reason is a `deferred: ...` line in `DELIVER_LOG` -- postfix's queue forgets it once a
   retry delivers the mail.
@@ -607,6 +608,7 @@ fails is a WARNING, which the `jobs` row shows.
 | `space` | the mailbox host | the maildir's or the archive's volume over `SPACE_WARN` % (WARN) / `SPACE_FAIL` % (FAIL); WARN: the archive queue waiting longer than `QUEUE_WARN` while the archive is there |
 | `logs` | the mailbox host | a mail log grew in a day more than `LOG_GROWTH` x its mean of the last 7 days, and more than 1 MB (WARN; learning while fewer than 3 days are known); `--install-mailhost` has newsyslog rotate them |
 | `triage` | nobody (shown) | today or yesterday more mails into `Mine` than `[triage] PASS_BUDGET` (WARN, naming the senders that passed most -- TRIAGE) |
+| `copy-consumer` | the mailbox host | when `[mailhost] COPY_FROM` and `COPY_TO_FOLDER` are both set: `.scan-until` in `COPY_TO_FOLDER` (read as `LOCAL_USER` via `as_user`, private regular file, at most 64 bytes, no symlinks) is missing, invalid or expired (observer stopped completing scans) |
 
 With no relay transport (`REMOTE_ACCESS` empty), relay, heartbeats,
 watchers and handler read `ok no relay` and alert nobody.
