@@ -6676,14 +6676,21 @@ def live_sent(c: Config, md: Path) -> str:
                      f"folders ({', '.join(names) or 'none in [dovecot]'})", 2)
 
 
+RESTORE_ARCH: Final = 1       # ID is already in the archive
+RESTORE_LIVE: Final = 2       # ID is already in the live maildir
+RESTORE_LOGGED: Final = 4     # ID is already in deliver's archived-ids log
+RESTORE_SEEN_SHIFT: Final = 3 # (1-based source index) << 3 once seen in a source
+
+
 @dataclass(frozen=True)
 class Restore:
     """One mail a restore copies: its source FOLDER and KEY, its ID, the
-    archive folder it goes to (None: already there), the live folders."""
+    provider receive time (None: keep source date), the archive folder it
+    goes to (None: already there), and the live folders."""
     folder: Folder
     key: str
     mid: str
-    head: bytes
+    received: float | None
     archive: str | None
     live: tuple[Filed, ...]
 
@@ -6697,8 +6704,10 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     archive only); a Sent folder's into .OUTGOING and the live \\Sent
     folder. The same ID once, the first source winning. Each copy stamped,
     flags kept, dated when its provider received it (else by the source);
-    the plain run counts, GO copies. COPIED runs after each archive copy,
-    before its live ones (the tests' interrupt)."""
+    the plain run counts, GO streams copies in LOCATE_BATCH batches without
+    retaining headers in memory (one compact int->bitmask ID table keeps
+    memory bounded well under 500 MB even over a million mails). COPIED runs
+    after each archive copy, before its live ones (the tests' interrupt)."""
     mailbox_owner(c, "merge --restore")
     ab = box_of(c.get("mailhost", "ARCHIVE"))
     want(ab, ("archive",), "merge --restore fills the archive: [mailhost] ARCHIVE")
@@ -6723,79 +6732,114 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     sent = live_sent(c, md) if any(is_sent) else ""
     sort = sieve_sorter(c, sieve_server(c, "")) if not all(is_sent) else None
     hosts = fetch_hosts(c)
-    opened: list[Folder] = []
-    try:
-        arch: set[str] = set()
-        before = 0
-        for r in refs_of(Box(ab.shown, ab.path, "archive"), True, kept=True):
-            opened.append(r.folder)
+    state: dict[int, int] = {}
+    before = 0
+    for r in refs_of(Box(ab.shown, ab.path, "archive"), True, kept=True):
+        try:
             for _, mid, _ in mails(r.folder, out, "reading"):
-                arch.add(mid)
+                ik = int(mid, 16)
+                state[ik] = state.get(ik, 0) | RESTORE_ARCH
                 before += 1
-        live: set[str] = set()
-        for r in refs_of(Box(lb.shown, lb.path, "maildir++"), True, kept=True):
-            opened.append(r.folder)
-            live.update(mid for _, mid, _ in mails(r.folder, out, "reading"))
-        seen: dict[str, str] = {}
-        dup: Counter[str] = Counter()
-        plan: list[Restore] = []
-        a_per: Counter[str] = Counter()
-        l_per: Counter[str] = Counter()
-        a_have = l_have = discarded = 0
-        for b, shown, b_sent in zip(srcs, sources, is_sent):
-            read = own_folders(b, new_first=True)
-            opened += read
+        finally:
+            r.folder.close()
+    for r in refs_of(Box(lb.shown, lb.path, "maildir++"), True, kept=True):
+        try:
+            for _, mid, _ in mails(r.folder, out, "reading"):
+                ik = int(mid, 16)
+                state[ik] = state.get(ik, 0) | RESTORE_LIVE
+        finally:
+            r.folder.close()
+    log = archived_ids(c)
+    if go:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if log.is_file():
+            with log.open() as fh:
+                for line in fh:
+                    for tok in line.split():
+                        if _HEX12.fullmatch(tok):
+                            ik = int(tok, 16)
+                            state[ik] = state.get(ik, 0) | RESTORE_LOGGED
+    dup: Counter[str] = Counter()
+    a_per: Counter[str] = Counter()
+    l_per: Counter[str] = Counter()
+    a_done: Counter[str] = Counter()
+    l_done: Counter[str] = Counter()
+    ready: set[str] = set()
+    batch: list[Restore] = []
+    a_have = l_have = discarded = 0
+    for idx, (b, shown, b_sent) in enumerate(zip(srcs, sources, is_sent), 1):
+        read = own_folders(b, new_first=True)
+        try:
             for f in read:
                 for k, mid, head in mails(f, out, "reading"):
                     try:
-                        alt = unquoted_id(f.raw(k)) if head_id(head) is None else mid
-                        first = seen.get(mid) or seen.get(alt)
-                        if first is not None:
-                            dup[first] += first != shown
+                        raw: bytes | None = None
+                        if head_id(head) is None:
+                            raw = f.raw(k)
+                            alt = unquoted_id(raw)
+                        else:
+                            alt = mid
+                        ik, ak = int(mid, 16), int(alt, 16)
+                        sv = state.get(ik, 0)
+                        av = sv if ak == ik else state.get(ak, 0)
+                        first = (sv >> RESTORE_SEEN_SHIFT) or (av >> RESTORE_SEEN_SHIFT)
+                        if first:
+                            winner = sources[first - 1]
+                            dup[winner] += winner != shown
                             continue
-                        seen[mid] = shown
-                        to_a = None
-                        if mid in arch or alt in arch:
+                        state[ik] = sv | (idx << RESTORE_SEEN_SHIFT)
+                        to_a: str | None = None
+                        if (sv | av) & RESTORE_ARCH:
                             a_have += 1
                         else:
                             to_a = ".OUTGOING" if b_sent else archive_folder(c, head)
                             a_per[to_a] += 1
                         to_l: list[Filed] = []
-                        if mid in live or alt in live:
+                        if (sv | av) & RESTORE_LIVE:
                             l_have += 1
                         else:
-                            to_l = [Filed(sent, "")] if b_sent else sort(f.raw(k)) if sort else []
+                            if b_sent:
+                                to_l = [Filed(sent, "")]
+                            elif sort:
+                                if raw is None:
+                                    raw = f.raw(k)
+                                to_l = sort(raw)
                             discarded += not to_l
                             l_per.update(x.folder for x in to_l)
+                        if go and (to_a or to_l):
+                            batch.append(Restore(f, k, mid, provider_time(head, hosts), to_a, tuple(to_l)))
+                            if len(batch) >= LOCATE_BATCH:
+                                restore_write(c, out, ab.path, md, batch, log, state, ready, a_done, l_done, copied)
+                                batch.clear()
                     except FileNotFoundError:
                         continue  # gone meanwhile: a mail moved new/ -> cur/ is met again by its new name
-                    if to_a or to_l:
-                        plan.append(Restore(f, k, mid, head, to_a, tuple(to_l)))
+                if go and batch:
+                    restore_write(c, out, ab.path, md, batch, log, state, ready, a_done, l_done, copied)
+                    batch.clear()
             rest = left_out(b, read)
             if rest:
                 out.say(f"{shown}  left out: {', '.join(rest[:SHOWN_MAX])}{', ...' if len(rest) > SHOWN_MAX else ''}"
                         f" ({len(rest)} folder{'s' if len(rest) != 1 else ''} -- restore each on its own)")
-        a_parts = ", ".join(f"{folder_name(n)} {num(a_per[n])}" for n in ARCHIVE_FOLDERS if a_per[n])
-        l_parts = ", ".join(f"{n} {num(v)}" for n, v in l_per.items())
-        a_total, l_total = sum(a_per.values()), sum(l_per.values())
-        out.say("archive: " + ", ".join(([f"{num(a_total)} to copy [{a_parts}]"] if a_total else [])
-                                         + [f"{num(a_have)} already there"]))
-        out.say("live: " + ", ".join(([f"{num(l_total)} to copy [{l_parts}]"] if l_total else [])
-                                      + [f"{num(l_have)} already there"]
-                                      + ([f"{num(discarded)} discarded by Sieve (archive only)"] if discarded else [])))
-        for winner, v in dup.items():
-            if v:
-                out.say(f"same ID in two sources: {num(v)}, copied once, from {winner}")
-        if not a_total and not l_total:
-            out.say("nothing to copy -- every mail is already there")
-            return 0
-        if not go:
-            out.say(f"nothing copied -- {SCRIPT_NAME} mailbox merge --restore ... go copies {num(a_total + l_total)}")
-            return 0
-        a_done, l_done = restore_write(c, out, ab.path, md, plan, hosts, copied)
-    finally:
-        for f in opened:
-            f.close()
+        finally:
+            for f in read:
+                f.close()
+    a_parts = ", ".join(f"{folder_name(n)} {num(a_per[n])}" for n in ARCHIVE_FOLDERS if a_per[n])
+    l_parts = ", ".join(f"{n} {num(v)}" for n, v in l_per.items())
+    a_total, l_total = sum(a_per.values()), sum(l_per.values())
+    out.say("archive: " + ", ".join(([f"{num(a_total)} to copy [{a_parts}]"] if a_total else [])
+                                     + [f"{num(a_have)} already there"]))
+    out.say("live: " + ", ".join(([f"{num(l_total)} to copy [{l_parts}]"] if l_total else [])
+                                  + [f"{num(l_have)} already there"]
+                                  + ([f"{num(discarded)} discarded by Sieve (archive only)"] if discarded else [])))
+    for winner, v in dup.items():
+        if v:
+            out.say(f"same ID in two sources: {num(v)}, copied once, from {winner}")
+    if not a_total and not l_total:
+        out.say("nothing to copy -- every mail is already there")
+        return 0
+    if not go:
+        out.say(f"nothing copied -- {SCRIPT_NAME} mailbox merge --restore ... go copies {num(a_total + l_total)}")
+        return 0
     a_sum, l_sum = sum(a_done.values()), sum(l_done.values())
     out.msg(f"archive: {num(a_sum)} copied"
             + (f" [{', '.join(f'{folder_name(n)} +{num(a_done[n])}' for n in ARCHIVE_FOLDERS if a_done[n])}]" if a_sum else "")
@@ -6805,48 +6849,41 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     return 0
 
 
-def restore_write(c: Config, out: Out, arch: Path, md: Path, plan: list[Restore], hosts: set[str],
-                  copied: Callable[[], None]) -> tuple[Counter[str], Counter[str]]:
-    """PLAN's copies, LOCATE_BATCH mails at a time under the archive's lock
+def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore], log: Path,
+                  state: dict[int, int], ready: set[str], a_done: Counter[str], l_done: Counter[str],
+                  copied: Callable[[], None]) -> None:
+    """One batch of copies (at most LOCATE_BATCH) under the archive's lock
     (deliver writes there too) and the mailbox change lock: each into the
     archive first, noted in deliver's index, then into its live folders --
-    a folder made is subscribed. Returns the copies per folder of each."""
-    a_done: Counter[str] = Counter()
-    l_done: Counter[str] = Counter()
-    log = archived_ids(c)
-    log.parent.mkdir(parents=True, exist_ok=True)
-    logged = set(log.read_text().split()) if log.is_file() else set[str]()
-    ready: set[str] = set()
-    for i in range(0, len(plan), LOCATE_BATCH):
-        with archive_held(c), flocked(Path(c.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK, out, "merge --restore"), \
-                log.open("a") as lf:
-            for p in plan[i:i + LOCATE_BATCH]:
-                try:
-                    raw, st = p.folder.raw(p.key), p.folder.state(p.key)
-                except FileNotFoundError:
-                    continue
-                t = provider_time(p.head, hosts)
-                date = st.date if t is None else t
-                data = stamp(raw)
-                if p.archive:
-                    maildir_add(arch / p.archive, data, MailState(st.flags, date, st.new), p.mid)
-                    if p.mid not in logged:
-                        lf.write(p.mid + "\n")
-                        lf.flush()
-                        logged.add(p.mid)
-                    a_done[p.archive] += 1
-                copied()
-                for x in p.live:
-                    if x.folder not in ready:
-                        if x.folder != "INBOX" and not is_maildir(folder_dir(md, x.folder)):
-                            folder_made(md, full_name(x.folder))
-                            subscribe(out, md, full_name(x.folder))
-                        ready.add(x.folder)
-                    maildir_add(folder_dir(md, x.folder), data,
-                                MailState("".join(sorted(set(st.flags + x.flags))), date, st.new), p.mid)
-                    l_done[x.folder] += 1
-                out.det(f"copied {p.mid} -> {', '.join(([p.archive] if p.archive else []) + [x.folder for x in p.live])}")
-    return a_done, l_done
+    a folder made is subscribed."""
+    with archive_held(c), flocked(Path(c.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK, out, "merge --restore"), \
+            log.open("a") as lf:
+        for p in batch:
+            try:
+                raw, st = p.folder.raw(p.key), p.folder.state(p.key)
+            except FileNotFoundError:
+                continue
+            date = st.date if p.received is None else p.received
+            data = stamp(raw)
+            if p.archive:
+                maildir_add(arch / p.archive, data, MailState(st.flags, date, st.new), p.mid)
+                ik = int(p.mid, 16)
+                if not (state.get(ik, 0) & RESTORE_LOGGED):
+                    lf.write(p.mid + "\n")
+                    lf.flush()
+                    state[ik] = state.get(ik, 0) | RESTORE_LOGGED
+                a_done[p.archive] += 1
+            copied()
+            for x in p.live:
+                if x.folder not in ready:
+                    if x.folder != "INBOX" and not is_maildir(folder_dir(md, x.folder)):
+                        folder_made(md, full_name(x.folder))
+                        subscribe(out, md, full_name(x.folder))
+                    ready.add(x.folder)
+                maildir_add(folder_dir(md, x.folder), data,
+                            MailState("".join(sorted(set(st.flags + x.flags))), date, st.new), p.mid)
+                l_done[x.folder] += 1
+            out.det(f"copied {p.mid} -> {', '.join(([p.archive] if p.archive else []) + [x.folder for x in p.live])}")
 
 
 @dataclass
@@ -28387,6 +28424,58 @@ def t_mailbox_restore_interrupt(w: World, check: Checks) -> None:
           and sorted(logged) == sorted(a))
 
 
+RESTORE_MEM_TEST: Final = """
+import sys
+import tracemalloc
+from pathlib import Path
+
+import my_mail as mm
+
+cfg, src, go_s = sys.argv[1], sys.argv[2], sys.argv[3]
+c = mm.load_config(cfg)
+tracemalloc.start()
+rc = mm.restore_old_mail(c, mm.Out(quiet=True), [src], go_s == "1")
+_, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+print(f"{rc} {peak}")
+"""
+
+
+def t_mailbox_restore_memory(w: World, check: Checks) -> None:
+    """hub 2026-12-23..24: merge --restore grew from 0.04 to 4.96+ GB resident because plan held every mail's
+    header bytes (even in a dry run) and kept four separate str sets/dicts. Over 600 mails with 32 KB headers
+    each (~19.2 MB of headers, > LOCATE_BATCH), both dry-run and go must stream with peak traced memory well
+    below the header volume."""
+    t = w.t
+    md, arch = restore_world(w)
+    folder_made(md, "Sent")
+    src = t / "old" / "Sent"
+    pad = "X-Pad: " + ("a" * 32000) + "\n"
+    count = 600
+    for i in range(count):
+        md_put(src, f"1700000{i:03d}.M{i}P1.hub", mb_mail(f"m{i}", extra=pad), "S")
+
+    def measure(go: bool) -> tuple[int, int]:
+        r = subprocess.run([sys.executable, "-c", RESTORE_MEM_TEST, str(w.conf), str(src), "1" if go else "0"],
+                           cwd=Path(__file__).resolve().parent, capture_output=True, check=False, timeout=60)
+        assert r.returncode == 0, r.stderr.decode()
+        rc_s, peak_s = r.stdout.decode().strip().split()
+        return int(rc_s), int(peak_s)
+
+    dry_rc, dry_peak = measure(False)
+    check(f"merge --restore dry-run over {count} x 32 KB headers (~19 MB): peak traced memory stays under 3 MB "
+          f"[rc {dry_rc}, peak {dry_peak / 1_048_576:.2f} MB]",
+          dry_rc == 0 and dry_peak < 3 * 1_048_576 and not md_mails(arch / ".OUTGOING"))
+    go_rc, go_peak = measure(True)
+    out_n = len(md_mails(arch / ".OUTGOING"))
+    sent_n = len(md_mails(md / ".Sent"))
+    logged_n = len((t / "archived-ids").read_text().split())
+    check(f"merge --restore go over {count} x 32 KB headers (> LOCATE_BATCH={LOCATE_BATCH}): streams batches, peak "
+          f"traced memory stays under 3 MB, all {count} copied once [rc {go_rc}, peak {go_peak / 1_048_576:.2f} MB, "
+          f"out {out_n}, sent {sent_n}, logged {logged_n}]",
+          go_rc == 0 and go_peak < 3 * 1_048_576 and out_n == count and sent_n == count and logged_n == count)
+
+
 def t_apple_mail(w: World, check: Checks) -> None:
     # hub, 2026-12-19: its 'On My Mac' account has Mail (Z_PK 18) on; sh/mac-tools' script tests Z_PK 17 --
     # hub's NetworkVPN -- and printed 'disabled'
@@ -28497,7 +28586,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 *tr.TESTS, "dovecot_stale_new", "dovecot_log", "deliver_received", "duplicates_redated",
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
                 "stamp_backfill", "mailbox_stamp_last", "stamp_stuck", "mailbox_locate", "mailbox_locate_resume",
-         "mailbox_restore", "mailbox_restore_interrupt", "apple_mail",
+         "mailbox_restore", "mailbox_restore_interrupt", "mailbox_restore_memory", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 
 

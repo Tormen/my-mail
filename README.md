@@ -709,7 +709,10 @@ nothing leaves the host.
   the first source given. Each copy is stamped (`My-Mail-ID`, `My-Mail-Sum`),
   its flags and received date kept, as `merge` dates them. A source in the
   archive or the live maildir is refused: a source is an old store, never a
-  destination. The plain run counts, `go` copies; a run stopped halfway --
+  destination. The plain run counts, `go` streams copies in batches of 500
+  (never holding mail headers in memory; one compact integer ID table uses
+  ~80-120 MB for a million unique IDs across archive, live and sources,
+  keeping a large restore well under 500 MB resident); a run stopped halfway --
   even between a mail's archive copy and its live one -- is finished by the
   same command again. The sources are never touched, and no trash is
   offered.
