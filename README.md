@@ -1010,7 +1010,10 @@ run as `LOCAL_USER`, whose files they are). Each run first brings the index
 level: a folder whose `cur/` and `new/` kept their times since it was last
 read whole is not even listed; in another the mails gone are dropped and the
 new ones read once each (a first build reads the whole store; Ctrl-C keeps
-what was read). Every filter's words, dates and sizes narrow the mails to
+what was read). A folder that changed while it was read is read again, in at
+most three attempts including the first; one still changing stops `show` and
+`save` (ERROR 361), and `find` ends with rc 2, not 1, when it found nothing,
+as it does while a copy in scope is unreadable. Every filter's words, dates and sizes narrow the mails to
 read, and each one left is judged as with `--in` a path, so the index never
 loses a match: `[mailbox index, 2 candidates of 220 803 mails]`, `[archive
 index, 2 candidates of 412 307 mails, indexed 3 new]`. A broken index is

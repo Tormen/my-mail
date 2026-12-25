@@ -9774,10 +9774,14 @@ def dove_ids(out: Out, d: Dove, names: list[str], ids: list[str]) -> list[tuple[
 
 @dataclass
 class Scope:
-    """What one place searched gave: the mails that matched, and the raw
-    value for the summary ('mailbox index, 2 candidates ...', 'read ... mails')."""
+    """What one place searched gave: the mails that matched, the raw
+    value for the summary ('mailbox index, 2 candidates ...', 'read ... mails'),
+    and the counts of distinct in-scope unreadable files and in-scope folders
+    that would not stand still."""
     matched: list[Cand]
     said: str
+    unreadable: int = 0
+    changed_folders: int = 0
 
 
 def judged(out: Out, cands: Iterator[Cand], filters: list[Filter], unread: list[str], bad: list[int]) -> list[Cand]:
@@ -9871,7 +9875,7 @@ def files_scope(c: Config, out: Out, q: Query, arg: str) -> Scope:
     finally:
         for ref in refs:
             ref.folder.close()
-    return Scope(hit, f"read {num(n[0])} mails in {shown}, {num(bad[0])} unreadable" + unread_said(unread))
+    return Scope(hit, f"read {num(n[0])} mails in {shown}, {num(bad[0])} unreadable" + unread_said(unread), unreadable=bad[0])
 
 
 MAILDIR_WORDS: Final = "maildir-words.sqlite"
@@ -9945,12 +9949,25 @@ def index_open(path: Path) -> sqlite3.Connection:
     return db
 
 
-def dir_time(p: Path) -> int:
-    """A directory's mtime in ns -- 0 when it is not there."""
+MAX_ATTEMPTS: Final = 3  # one indexed search, the first included
+
+
+def dir_stamp(path: Path) -> tuple[str, int, int]:
+    """(dirs, cur_ns, new_ns) for Maildir PATH: dirs is '<dev>:<cur_ino>:<new_ino>'
+    (0 for a missing subdir); cur_ns and new_ns are mtime_ns (0 when missing)."""
+    dev = c_ino = n_ino = c_ns = n_ns = 0
     try:
-        return p.stat().st_mtime_ns
+        cs = (path / "cur").stat()
+        dev, c_ino, c_ns = cs.st_dev, cs.st_ino, cs.st_mtime_ns
     except FileNotFoundError:
-        return 0
+        pass
+    try:
+        ns = (path / "new").stat()
+        dev = dev or ns.st_dev
+        n_ino, n_ns = ns.st_ino, ns.st_mtime_ns
+    except FileNotFoundError:
+        pass
+    return f"{dev}:{c_ino}:{n_ino}", c_ns, n_ns
 
 
 def index_drop(db: sqlite3.Connection, ids: list[int]) -> None:
@@ -9964,20 +9981,26 @@ def index_drop(db: sqlite3.Connection, ids: list[int]) -> None:
 @dataclass(frozen=True)
 class Synced:
     """What index_sync did: mails READ into the index, GONE out of it, BAD
-    unreadable -- left for the next run, with BAD_FILES naming each (folder, key)."""
+    unreadable -- left for the next run, with BAD_FILES naming each (folder, key),
+    MOVED naming folders whose stamp changed while listed/read, and STAMPS
+    recording each folder's (folder, dirs, cur, new) taken before listing."""
     read: int
     gone: int
     bad: int
     bad_files: tuple[tuple[str, str], ...] = ()
+    moved: tuple[str, ...] = ()
+    stamps: tuple[tuple[str, str, int, int], ...] = ()
 
 
-def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, what: str = "archive's") -> Synced:
-    """Bring the index level with folders REFS. A folder whose cur/ and new/
-    still have the times stored is not even listed; in another the mails gone
-    are dropped (a file renamed for new flags is gone and new) and the new ones
-    read once each, committed every INDEX_COMMIT mails -- its times stored only
-    once every mail was read, so what an interrupt or an unreadable file left
-    is the next run's."""
+def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading,
+               what: str = "archive's", force: frozenset[str] = frozenset()) -> Synced:
+    """Bring the index level with folders REFS. A folder not in FORCE whose
+    cur/ and new/ still have the times stored is not even listed; in another
+    the mails gone are dropped (a file renamed for new flags is gone and new)
+    and the new ones read once each, committed every INDEX_COMMIT mails. A
+    folder's times are stored only when it stood still while listed and read
+    and had no unreadable file; any other drops its cached times so the next
+    pass re-lists it, and a folder whose stamp changed is named in Synced.moved."""
     names = sorted(ref.shown for ref in refs)
     gone = 0
     for (n,) in db.execute("SELECT DISTINCT folder FROM mail").fetchall():
@@ -9989,11 +10012,14 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
         db.execute(f"DELETE FROM folder WHERE name NOT IN ({','.join('?' * len(names))})", names)
     else:
         db.execute("DELETE FROM folder")
-    work: list[tuple[Ref, tuple[int, int], list[str]]] = []
+    stamps: list[tuple[str, str, int, int]] = []
+    work: list[tuple[Ref, str, tuple[int, int], list[str]]] = []
     for ref in refs:
-        stamp = (dir_time(ref.folder.path / "cur"), dir_time(ref.folder.path / "new"))  # before listing
+        dirs, cur_ns, new_ns = dir_stamp(ref.folder.path)  # before listing
+        stamp = (cur_ns, new_ns)
+        stamps.append((ref.shown, dirs, cur_ns, new_ns))
         row = db.execute("SELECT cur, new FROM folder WHERE name = ?", (ref.shown,)).fetchone()
-        if row is not None and (row[0], row[1]) == stamp:
+        if ref.shown not in force and row is not None and (row[0], row[1]) == stamp:
             continue
         have: dict[str, int] = dict(db.execute("SELECT key, id FROM mail WHERE folder = ?", (ref.shown,)).fetchall())
         keys = list(ref.folder.keys())
@@ -10001,16 +10027,18 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
         lost = [i for k, i in have.items() if k not in now]
         index_drop(db, lost)
         gone += len(lost)
-        work.append((ref, stamp, [k for k in keys if k not in have]))
+        work.append((ref, dirs, stamp, [k for k in keys if k not in have]))
     db.commit()
     todo = sum(len(new) for *_, new in work)
     if todo > INDEX_COMMIT:
         out.msg(f"the {what} index reads {num(todo)} new mails first" + ("" if out.verbose else " (-V: progress)"))
     read = bad = 0
     bad_files: list[tuple[str, str]] = []
-    for ref, stamp, new in work:
+    moved: list[str] = []
+    for ref, dirs, stamp, new in work:
         f = ref.folder
         whole = True
+        vanished = False
         for k in new:
             try:
                 raw = f.raw(k)
@@ -10018,7 +10046,8 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
                 row = (ref.shown, k, m.mid(), m.when(), m.vsize())
                 words = mail_words(m)
             except FileNotFoundError:
-                continue  # gone meanwhile: the next run drops nothing for it
+                vanished = True
+                continue  # gone meanwhile: folder changed
             except OSError as e:
                 out.dbg(f"unreadable: {e}")
                 bad += 1
@@ -10033,10 +10062,16 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading, wh
                 db.commit()
             if read % PROGRESS == 0:
                 out.det(f"the {what} index: {num(read)} of {num(todo)} new mails read")
-        if whole:
+        after_dirs, after_cur, after_new = dir_stamp(ref.folder.path)
+        if vanished or (after_dirs, after_cur, after_new) != (dirs, stamp[0], stamp[1]):
+            moved.append(ref.shown)
+            db.execute("DELETE FROM folder WHERE name = ?", (ref.shown,))
+        elif whole:
             db.execute("INSERT OR REPLACE INTO folder(name, cur, new) VALUES (?, ?, ?)", (ref.shown, *stamp))
+        else:
+            db.execute("DELETE FROM folder WHERE name = ?", (ref.shown,))
         db.commit()
-    return Synced(read, gone, bad, tuple(bad_files))
+    return Synced(read, gone, bad, tuple(bad_files), tuple(moved), tuple(stamps))
 
 
 def index_ids(db: sqlite3.Connection, needs: list[Need]) -> set[int] | None:
@@ -10065,10 +10100,9 @@ def index_ids(db: sqlite3.Connection, needs: list[Need]) -> set[int] | None:
     return sets[0].intersection(*sets[1:]) if sets else None
 
 
-def index_target(c: Config, where: str, verb: str, line: list[str]) -> tuple[list[Ref], Path, str, str]:
-    """The mailbox folders, sqlite path, summary label and progress noun for
-    your live mailbox (WHERE '') or the archive ('archive'). Refused off the
-    mailbox host (Err 085) or as another user than LOCAL_USER (Err 300)."""
+def index_place(c: Config, where: str, verb: str, line: list[str]) -> tuple[Path, str, str, str]:
+    """Validate host, LOCAL_USER and store path BEFORE taking the index lock
+    (Err 085, 097, 300 at once). Returns (sqlite_path, store_arg, label, what)."""
     hosts = c.words("warn", "LOCAL_MAILBOX_HOSTS")
     if not is_mailbox_host(c):  # the remote shell parses the line again: quoted twice
         raise Err("085", f"no dovecot mailbox on {hostname_short()} "
@@ -10086,56 +10120,164 @@ def index_target(c: Config, where: str, verb: str, line: list[str]) -> tuple[lis
                          f"not as {me} -- {user} keeps the {what} index", 2)
     base = Path(c.get("mailhost", "ARCHIVE_QUEUE")).parent
     if where == "archive":
-        b = box_of(c.get("mailhost", "ARCHIVE"))
+        store = c.get("mailhost", "ARCHIVE")
+        b = box_of(store)
         want(b, ("archive",), "[mailhost] ARCHIVE must be an archive (.INCOMING + .OUTGOING)")
-        return refs_of(b, True, kept=True), base / ARCHIVE_WORDS, "archive index", "archive's"
-    b = box_of(str(maildir_of(c)))
+        return base / ARCHIVE_WORDS, store, "archive index", "archive's"
+    store = str(maildir_of(c))
+    b = box_of(store)
     want(b, ("maildir", "maildir++", "archive"), "[mailhost] MAILDIR must be a maildir")
-    return refs_of(b, True, kept=True), base / MAILDIR_WORDS, "mailbox index", "mailbox's"
+    return base / MAILDIR_WORDS, store, "mailbox index", "mailbox's"
+
+
+def index_refs(store: str, where: str) -> list[Ref]:
+    """Current Maildir folders of STORE (listed inside the lock and again after candidate reads)."""
+    b = box_of(store)
+    if where == "archive":
+        want(b, ("archive",), "[mailhost] ARCHIVE must be an archive (.INCOMING + .OUTGOING)")
+    else:
+        want(b, ("maildir", "maildir++", "archive"), "[mailhost] MAILDIR must be a maildir")
+    return refs_of(b, True, kept=True)
+
+
+def index_scope_names(refs: list[Ref], folders: list[str], recurse: bool) -> set[str]:
+    return set(folder_scope(ref_names(refs), folders, recurse)) if folders else {ref.shown for ref in refs}
+
+
+def index_changed_folders(store: str, where: str, folders: list[str], recurse: bool,
+                          keep: set[str], before: dict[str, tuple[str, int, int]]) -> set[str]:
+    """In-scope folders that were added, lost, renamed, replaced or had cur/new mtime change
+    since BEFORE (Synced.stamps). Changes outside the scope return empty."""
+    after_refs = index_refs(store, where)
+    try:
+        after_keep = index_scope_names(after_refs, folders, recurse)
+    except Err:
+        return set(keep)
+    changed: set[str] = after_keep ^ keep
+    by_after = {ref.shown: ref.folder for ref in after_refs}
+    for fo in keep & after_keep:
+        if dir_stamp(by_after[fo].path) != before.get(fo):
+            changed.add(fo)
+    return changed
+
+
+class _StaleMail(Exception):
+    """Internal signal that a candidate file vanished or changed ID while read."""
 
 
 def index_scope(c: Config, out: Out, q: Query, where: str, line: list[str]) -> Scope:
     """Your mailbox (WHERE '') or --in archive ('archive'): the word+ID index
     brought level with its folders (index_sync), narrowed by every filter's
     need (index_ids); each mail left is then read and judged as files_scope's
-    are. As LOCAL_USER only (Err 300): the index is that user's, beside
-    ARCHIVE_QUEUE."""
-    refs, path, label, what = index_target(c, where, "find", line)
-    keep = set(folder_scope(ref_names(refs), q.folders, q.recurse)) if q.folders else {ref.shown for ref in refs}
+    are, rechecking in-scope folders and stamps after reading (at most
+    MAX_ATTEMPTS attempts). As LOCAL_USER only (Err 300): the index is that
+    user's, beside ARCHIVE_QUEUE."""
+    path, store, label, what = index_place(c, where, "find", line)
     r = reading_of(c)
-    try:
-        with flocked(path.with_suffix(".lock"), out, f"find ({label})", said=True):
-            db = index_open(path)
-            try:
-                done = index_sync(db, out, refs, r, what)
-                ids = index_ids(db, [f.need() for f in q.filters])
-                rows: list[tuple[int, str, str]] = db.execute("SELECT id, folder, key FROM mail").fetchall()
-            finally:
-                db.close()
-    except sqlite3.Error as e:
-        raise Err("302", f"find ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
-    picked = [(fo, k) for i, fo, k in rows if fo in keep and (ids is None or i in ids)]
-    by = {ref.shown: ref.folder for ref in refs}
-    bad = [done.bad]
+    drop: list[tuple[str, str]] = []
+    force: frozenset[str] = frozenset()
+    total_read = total_gone = 0
 
-    def cands() -> Iterator[Cand]:
-        for fo, k in picked:
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            with flocked(path.with_suffix(".lock"), out, f"find ({label})", said=True):
+                refs = index_refs(store, where)
+                keep = index_scope_names(refs, q.folders, q.recurse)
+                by = {ref.shown: ref.folder for ref in refs}
+                db = index_open(path)
+                try:
+                    if drop:
+                        for fo, k in drop:
+                            row = db.execute("SELECT id FROM mail WHERE folder = ? AND key = ?", (fo, k)).fetchone()
+                            if row is not None:
+                                index_drop(db, [row[0]])
+                            db.execute("DELETE FROM folder WHERE name = ?", (fo,))
+                        db.commit()
+                        drop.clear()
+                    done = index_sync(db, out, refs, r, what, force=force)
+                    ids = index_ids(db, [f.need() for f in q.filters])
+                    rows: list[tuple[int, str, str, str]] = db.execute("SELECT id, folder, key, mid FROM mail").fetchall()
+                finally:
+                    db.close()
+        except sqlite3.Error as e:
+            raise Err("302", f"find ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
+
+        total_read += done.read
+        total_gone += done.gone
+        before = {fo: (dirs, cur, new) for fo, dirs, cur, new in done.stamps}
+        picked = [(fo, k, mid) for i, fo, k, mid in rows if fo in keep and fo in by and (ids is None or i in ids)]
+        bad_set: set[tuple[str, str]] = {(fo, k) for fo, k in done.bad_files if fo in keep}
+        stale: list[tuple[str, str]] = []
+        unread: list[str] = []
+
+        def checked_loader(f: Folder, fo: str, k: str, want_mid: str) -> Callable[[], bytes]:
+            def load() -> bytes:
+                try:
+                    raw = f.raw(k)
+                except FileNotFoundError:
+                    stale.append((fo, k))
+                    raise _StaleMail() from None
+                except OSError as e:
+                    out.dbg(f"unreadable: {e}")
+                    bad_set.add((fo, k))
+                    raise
+                if mail_id(raw) != want_mid:
+                    stale.append((fo, k))
+                    raise _StaleMail()
+                return raw
+            return load
+
+        order = sorted(q.filters, key=lambda f: f.rank)
+        hit: list[Cand] = []
+        for fo, k, want_mid in picked:
             f = by[fo]
             try:
                 head = f.head(k)
             except FileNotFoundError:
+                stale.append((fo, k))
                 continue
             except OSError as e:
                 out.dbg(f"unreadable: {e}")
-                bad[0] += 1
+                bad_set.add((fo, k))
                 continue
-            yield Cand(head, loader(f, k), fo, arrival_of(f, k), r, where, path=file_of(f, k))
-    unread: list[str] = []
-    hit = judged(out, cands(), q.filters, unread, bad)
-    said = (f"{label}, {num(len(picked))} candidates of {num(len(rows))} mails"
-            + (f", indexed {num(done.read)} new" if done.read else "") + (f", {num(done.gone)} gone" if done.gone else "")
-            + (f", {num(bad[0])} unreadable" if bad[0] else ""))
-    return Scope(hit, said + unread_said(unread))
+            h_id = head_id(head)
+            if h_id is not None and h_id != want_mid:
+                stale.append((fo, k))
+                continue
+            m = Cand(head, checked_loader(f, fo, k, want_mid), fo, arrival_of(f, k), r, where, path=file_of(f, k))
+            try:
+                ok = all(flt.admits(m) for flt in order)
+                if ok:
+                    m.settle()
+            except (_StaleMail, FileNotFoundError):
+                if (fo, k) not in stale:
+                    stale.append((fo, k))
+                continue
+            except OSError as e:
+                out.dbg(f"unreadable: {e}")
+                bad_set.add((fo, k))
+                continue
+            unread += m.unread
+            if ok:
+                hit.append(m)
+
+        moved: set[str] = {fo for fo in done.moved if fo in keep}
+        moved |= {fo for fo, _ in stale}
+        moved |= index_changed_folders(store, where, q.folders, q.recurse, keep, before)
+        if not moved or attempt == MAX_ATTEMPTS - 1:
+            if moved:
+                hit = [m for m in hit if m.folder not in moved]
+            bad_n = len(bad_set)
+            changed_n = len(moved)
+            said = (f"{label}, {num(len(picked))} candidates of {num(len(rows))} mails"
+                    + (f", indexed {num(total_read)} new" if total_read else "")
+                    + (f", {num(total_gone)} gone" if total_gone else "")
+                    + (f", {num(bad_n)} unreadable" if bad_n else "")
+                    + (f", {num(changed_n)} folder{'s' if changed_n != 1 else ''} changed meanwhile" if changed_n else ""))
+            return Scope(hit, said + unread_said(unread), unreadable=bad_n, changed_folders=changed_n)
+        drop = stale
+        force = frozenset(moved)
+    raise AssertionError("unreachable")
 
 
 def att_list(atts: list[Att]) -> str:
@@ -10152,11 +10294,14 @@ def cmd_find(conf: Callable[[], Config], out: Out, args: list[str]) -> int:
     mailbox_there(c, out, "find", q.ins, ["find", *args])
     found: list[Cand] = []
     said: list[str] = []
+    unreadable = changed = 0
     for where in q.ins or [""]:
         s = (index_scope(c, out, q, where, ["find", *args]) if where in ("", "archive")
              else files_scope(c, out, q, where))
         found += s.matched
         said.append(s.said)
+        unreadable += s.unreadable
+        changed += s.changed_folders
     found.sort(key=lambda m: m.when())
     if found:
         rows = [(m, m.key(), time.strftime("%Y-%m-%d %H:%M", time.localtime(m.when())),
@@ -10177,7 +10322,9 @@ def cmd_find(conf: Callable[[], Config], out: Out, args: list[str]) -> int:
                 if atts:
                     out.det(f"attachments: {att_list(atts)}")
     out.say(f"{num(len(found))} mail{'' if len(found) == 1 else 's'} [{'; '.join(said)}]")
-    return 0 if found else 1
+    if found:
+        return 0
+    return 2 if (unreadable or changed) else 1
 
 
 TERMINAL_SSH: Final = ("-t", "-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10")
@@ -10295,20 +10442,23 @@ def parse_handle(out: Out, verb: str, args: list[str]) -> HandleArgs:
 
 def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[str]) -> list[Cand]:
     """The mails of your mailbox (WHERE '') or the archive ('archive') whose ID
-    starts with H.prefix, looked up in the word+ID index (index_sync, then an
-    indexed prefix range query on mail.mid). Verifies each candidate's bytes
-    against its indexed mid (re-levelling once if stale or vanished) and stops
-    with Err 360 when any mail in scope is unreadable."""
-    refs, path, label, what = index_target(c, where, line[0], line)
-    keep = set(folder_scope(ref_names(refs), h.folders, h.recurse)) if h.folders else {ref.shown for ref in refs}
-    by = {ref.shown: ref.folder for ref in refs}
+    starts with H.prefix, looked up in the word+ID index. Lists the folder set
+    inside the lock, rechecks in-scope folders and stamps after reading bytes
+    (at most MAX_ATTEMPTS attempts), stops with Err 360 on any unreadable
+    in-scope mail, and stops with Err 361 if in-scope folders keep changing."""
+    path, store, label, what = index_place(c, where, line[0], line)
     r = reading_of(c)
     hi = h.prefix + "{"
     drop: list[tuple[str, str]] = []  # stale (folder, key) rows whose bytes changed or vanished
+    force: frozenset[str] = frozenset()
+    last_moved: list[str] = []
 
-    for attempt in range(2):
+    for _ in range(MAX_ATTEMPTS):
         try:
             with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})", said=True):
+                refs = index_refs(store, where)
+                keep = index_scope_names(refs, h.folders, h.recurse)
+                by = {ref.shown: ref.folder for ref in refs}
                 db = index_open(path)
                 try:
                     if drop:
@@ -10319,7 +10469,7 @@ def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[
                             db.execute("DELETE FROM folder WHERE name = ?", (fo,))
                         db.commit()
                         drop.clear()
-                    done = index_sync(db, out, refs, r, what)
+                    done = index_sync(db, out, refs, r, what, force=force)
                     rows: list[tuple[str, str, str]] = db.execute(
                         "SELECT folder, key, mid FROM mail WHERE mid >= ? AND mid < ?", (h.prefix, hi)
                     ).fetchall()
@@ -10328,7 +10478,8 @@ def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[
         except sqlite3.Error as e:
             raise Err("302", f"{line[0]} ({label}): its index {path}: {e} -- trash it, the next run builds it anew", 2) from e
 
-        unreadable: list[str] = [f"{fo}/{k}" for fo, k in done.bad_files if fo in keep]
+        before = {fo: (dirs, cur, new) for fo, dirs, cur, new in done.stamps}
+        unreadable_keys: dict[str, None] = {f"{fo}/{k}": None for fo, k in done.bad_files if fo in keep}
         found: list[Cand] = []
         stale: list[tuple[str, str]] = []
         for fo, k, want_mid in rows:
@@ -10341,7 +10492,7 @@ def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[
                 stale.append((fo, k))
                 continue
             except OSError:
-                unreadable.append(f"{fo}/{k}")
+                unreadable_keys[f"{fo}/{k}"] = None
                 continue
             m = cand_from_bytes(raw, fo, arrival_of(f, k), r, where, path=file_of(f, k))
             actual = m.mid()
@@ -10350,22 +10501,28 @@ def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[
                 continue
             found.append(m)
 
-        if unreadable:
+        if unreadable_keys:
+            unreadable = list(unreadable_keys)
             who = pwd.getpwuid(os.geteuid()).pw_name
             shown = ", ".join(unreadable[:3]) + (f", +{len(unreadable) - 3} more" if len(unreadable) > 3 else "")
             tail = "nothing written" if line[0] == "save" else "nothing shown"
             raise Err("360", f"{line[0]} {h.shown}: {num(len(unreadable))} mail{'s' if len(unreadable) != 1 else ''} "
                              f"in scope unreadable as {who} ({shown}) -- which mail {h.prefix} is stays open; "
                              f"{tail}", 2)
-        if not stale:
+
+        moved: set[str] = {fo for fo in done.moved if fo in keep}
+        moved |= {fo for fo, _ in stale}
+        moved |= index_changed_folders(store, where, h.folders, h.recurse, keep, before)
+        if not moved:
             return found
-        if attempt == 0:
-            drop = stale
-            continue
-        shown_stale = ", ".join(f"{fo}/{k}" for fo, k in stale[:3])
-        tail = "nothing written" if line[0] == "save" else "nothing shown"
-        raise Err("361", f"{line[0]} {h.shown}: index stale for {shown_stale} after re-sync -- {tail}", 2)
-    return []
+        last_moved = sorted(moved)
+        drop = stale
+        force = frozenset(moved)
+
+    shown_moved = ", ".join(last_moved[:3]) + (f", +{len(last_moved) - 3} more" if len(last_moved) > 3 else "")
+    tail = "nothing written" if line[0] == "save" else "nothing shown"
+    raise Err("361", f"{line[0]} {h.shown}: {shown_moved} changed while read, {MAX_ATTEMPTS} attempts -- "
+                     f"which mail {h.prefix} is stays open; {tail}", 2)
 
 
 def files_candidates(c: Config, out: Out, h: HandleArgs, arg: str) -> list[Cand]:
@@ -23442,6 +23599,178 @@ def t_index_resolve(w: World, check: Checks) -> None:
         p_other.chmod(0o600)
         check(f"show --folder:INBOX with unreadable mail in .Other: succeeds [rc {r.returncode}]",
               r.returncode == 0 and "ID:      bbccee123456  (INBOX)" in r.stdout.decode())
+        # Probe 2e: find exit codes with unreadable files (in-scope 0 hits -> rc 2; out-of-scope -> rc 1; verified hit -> rc 0)
+        p_unr = md_put(t / "md", "4.unr", raw_mail("eweka locked", extra="My-Mail-ID: dddd00123456\n"))
+        p_unr.chmod(0)
+        r_u0 = w.run("find", "nonexistentword")
+        r_uh = w.run("find", "original")
+        p_unr.chmod(0o600)
+        p_unr.unlink()
+        p_other2 = md_put(t / "md" / ".Other", "4.other_unr", raw_mail("other locked", extra="My-Mail-ID: eeee00123456\n"))
+        p_other2.chmod(0)
+        r_uo = w.run("find", "nonexistentword", "--folder:INBOX/")
+        p_other2.chmod(0o600)
+        p_other2.unlink()
+        check(f"find with unreadable in-scope file: 0 hits -> rc 2, verified hit -> rc 0 with '1 unreadable', "
+              f"out-of-scope unreadable -> rc 1 [rcs {r_u0.returncode} {r_uh.returncode} {r_uo.returncode}]",
+              r_u0.returncode == 2 and b"1 unreadable" in r_u0.stdout
+              and r_uh.returncode == 0 and b"1 unreadable" in r_uh.stdout
+              and r_uo.returncode == 1 and b"unreadable" not in r_uo.stdout)
+
+    # Probe 3 (Task J / design f80756 unit 3): new/ -> cur/ listing race, 3-attempt cap, .Bills during warm read, head->raw swap
+    race_root = t / "race"
+    race_code = (
+        "import json, os, shutil, sys\n"
+        f"sys.path[:0] = [{str(Path(__file__).resolve().parent)!r}]\n"
+        "import my_mail as m\n"
+        "from pathlib import Path\n"
+        f"conf = {str(w.conf)!r}\n"
+        f"md = Path({str(t / 'md')!r})\n"
+        f"idx = Path({str(t / MAILDIR_WORDS)!r})\n"
+        f"root = Path({str(race_root)!r})\n"
+        "root.mkdir(parents=True, exist_ok=True)\n"
+        "def reset_md(cur_files, new_files):\n"
+        "    if md.exists():\n"
+        "        shutil.rmtree(md)\n"
+        "    for s in ('cur', 'new', 'tmp'):\n"
+        "        (md / s).mkdir(parents=True)\n"
+        "    for k, b in cur_files.items():\n"
+        "        (md / 'cur' / k).write_bytes(b)\n"
+        "    for k, b in new_files.items():\n"
+        "        (md / 'new' / k).write_bytes(b)\n"
+        "    if idx.exists():\n"
+        "        idx.unlink()\n"
+        "def run_cmd(argv):\n"
+        "    out = m.CapOut()\n"
+        "    fns = {'find': m.cmd_find, 'show': m.cmd_show, 'save': m.cmd_save}\n"
+        "    try:\n"
+        "        rc = fns[argv[0]](lambda: m.load_config(conf), out, argv[1:])\n"
+        "        return rc, '\\n'.join(out.lines), ''\n"
+        "    except m.Err as e:\n"
+        "        return e.rc, '\\n'.join(out.lines), e.line()\n"
+        "orig_keys = m.MaildirFolder.keys\n"
+        "orig_raw = m.MaildirFolder.raw\n"
+        "m_a = m.raw_mail('orig A', 'alpha\\n', extra='My-Mail-ID: bbccee123456\\n')\n"
+        "m_x = m.raw_mail('moved X', 'eweka body\\n', extra='My-Mail-ID: bbcc00123456\\n')\n"
+        "res = {}\n"
+        "# 3a. Exact Task J race: cur/A:2,S and new/X; X moves new/ -> cur/ between cur/ and new/ listing\n"
+        "reset_md({'A:2,S': m_a}, {'X': m_x})\n"
+        "moves = [('new/X', 'cur/X:2,S')]\n"
+        "listings = [0]\n"
+        "def raced_keys(self):\n"
+        "    if self.shown == 'INBOX':\n"
+        "        listings[0] += 1\n"
+        "    for sub in self.subs:\n"
+        "        try:\n"
+        "            with os.scandir(self.path / sub) as it:\n"
+        "                names = [e.name for e in it if not e.name.startswith('.') and e.is_file(follow_symlinks=False)]\n"
+        "        except (FileNotFoundError, NotADirectoryError):\n"
+        "            continue\n"
+        "        for n in names:\n"
+        "            yield f'{sub}/{n}'\n"
+        "        if sub == 'cur' and self.shown == 'INBOX' and moves:\n"
+        "            src, dst = moves.pop(0)\n"
+        "            os.replace(self.path / src, self.path / dst)\n"
+        "m.MaildirFolder.keys = raced_keys\n"
+        "dl = root / 'dl_j'\n"
+        "dl.mkdir()\n"
+        "rc, o, e = run_cmd(['save', 'bbcc', str(dl), '--mail'])\n"
+        "res['j_save'] = [rc, e, [p.name for p in dl.iterdir()], listings[0]]\n"
+        "# 3b. Same race under find eweka: must find hit (rc 0), never rc 1\n"
+        "reset_md({'A:2,S': m_a}, {'X': m_x})\n"
+        "moves[:] = [('new/X', 'cur/X:2,S')]\n"
+        "rc, o, e = run_cmd(['find', 'eweka'])\n"
+        "res['j_find'] = [rc, 'bbcc00123456' in o]\n"
+        "# 3c. Continuous movement across 3 attempts -> save gives ERROR 361 (3 attempts), empty dir; empty find gives rc 2\n"
+        "reset_md({'A:2,S': m_a}, {'X1': m_x, 'X2': m_x, 'X3': m_x})\n"
+        "moves[:] = [('new/X1', 'cur/X1:2,S'), ('new/X2', 'cur/X2:2,S'), ('new/X3', 'cur/X3:2,S')]\n"
+        "listings[0] = 0\n"
+        "dl3 = root / 'dl_3'\n"
+        "dl3.mkdir()\n"
+        "rc, o, e = run_cmd(['save', 'bbcc', str(dl3), '--mail'])\n"
+        "res['cap_save'] = [rc, e, [p.name for p in dl3.iterdir()], listings[0]]\n"
+        "reset_md({'A:2,S': m_a}, {'X1': m_x, 'X2': m_x, 'X3': m_x})\n"
+        "moves[:] = [('new/X1', 'cur/X1:2,S'), ('new/X2', 'cur/X2:2,S'), ('new/X3', 'cur/X3:2,S')]\n"
+        "rc, o, e = run_cmd(['find', 'notpresentanywhere'])\n"
+        "res['cap_find'] = [rc, o]\n"
+        "m.MaildirFolder.keys = orig_keys\n"
+        "# 3d. New folder .Bills created during warm candidate read: save bbcc -> ERROR 062; --folder:INBOX/ saves\n"
+        "reset_md({'A:2,S': m_a}, {})\n"
+        "run_cmd(['find', '--size:-0'])\n"
+        "fired = [False]\n"
+        "def raw_makes_bills(self, key):\n"
+        "    data = orig_raw(self, key)\n"
+        "    if not fired[0] and self.shown == 'INBOX':\n"
+        "        fired[0] = True\n"
+        "        for s in ('cur', 'new', 'tmp'):\n"
+        "            (md / '.Bills' / s).mkdir(parents=True, exist_ok=True)\n"
+        "        (md / '.Bills' / 'cur' / 'X:2,S').write_bytes(m_x)\n"
+        "    return data\n"
+        "m.MaildirFolder.raw = raw_makes_bills\n"
+        "dlb = root / 'dl_bills'\n"
+        "dlb.mkdir()\n"
+        "rc, o, e = run_cmd(['save', 'bbcc', str(dlb), '--mail'])\n"
+        "res['bills_all'] = [rc, e, [p.name for p in dlb.iterdir()]]\n"
+        "reset_md({'A:2,S': m_a}, {})\n"
+        "run_cmd(['find', '--size:-0'])\n"
+        "fired[0] = False\n"
+        "dli = root / 'dl_inbox'\n"
+        "dli.mkdir()\n"
+        "rc, o, e = run_cmd(['save', 'bbcc', str(dli), '--mail', '--folder:INBOX/'])\n"
+        "res['bills_inbox'] = [rc, e, [p.name for p in dli.iterdir()]]\n"
+        "# 3e. File replaced between head() and raw() in find: never pair mail 1's From with mail 2's body\n"
+        "m_1 = b'From: alice@x.test\\nTo: me@site.test\\nMy-Mail-ID: aaaa11112222\\nSubject: invoice\\n\\nhello\\n'\n"
+        "m_2 = b'From: bob@x.test\\nTo: me@site.test\\nMy-Mail-ID: bbbb11112222\\nSubject: other\\n\\ninvoice\\n'\n"
+        "reset_md({'1.m': m_1}, {})\n"
+        "run_cmd(['find', '--size:-0'])\n"
+        "swapped = [False]\n"
+        "def raw_swaps(self, key):\n"
+        "    if not swapped[0] and key == 'cur/1.m':\n"
+        "        swapped[0] = True\n"
+        "        tmp = self.path / 'cur' / '.swap.tmp'\n"
+        "        tmp.write_bytes(m_2)\n"
+        "        os.replace(tmp, self.path / key)\n"
+        "    return orig_raw(self, key)\n"
+        "m.MaildirFolder.raw = raw_swaps\n"
+        "rc, o, e = run_cmd(['find', '--header:from:alice', '--body:invoice'])\n"
+        "res['head_raw_swap'] = [rc, o]\n"
+        "m.MaildirFolder.raw = orig_raw\n"
+        "print(json.dumps(res))\n"
+    )
+    pr = subprocess.run([sys.executable, "-I", "-S", "-c", race_code], capture_output=True, check=False, timeout=60)
+    res_j: dict[str, list[object]] = json.loads(pr.stdout or b"{}") if pr.returncode == 0 else {}
+    j_save = res_j.get("j_save", [])
+    cap_save = res_j.get("cap_save", [])
+    cap_find = res_j.get("cap_find", [])
+    bills_all = res_j.get("bills_all", [])
+    bills_inbox = res_j.get("bills_inbox", [])
+    head_swap = res_j.get("head_raw_swap", [])
+    bi_files = bills_inbox[2] if len(bills_inbox) >= 3 and isinstance(bills_inbox[2], list) else []
+    check(f"Task J race (new/ -> cur/ between cur/ and new/ listing): save bbcc --mail gives ERROR 062, rc 2, "
+          f"destination empty [{pr.returncode} {j_save} {pr.stderr.decode()[-300:]!r}]",
+          pr.returncode == 0 and len(j_save) == 4
+          and j_save[0] == 2 and "ERROR 062" in str(j_save[1])
+          and j_save[2] == [] and j_save[3] == 2)
+    check(f"Task J race under find eweka: retries and finds bbcc00123456 (rc 0, never rc 1) [{res_j.get('j_find')}]",
+          res_j.get("j_find") == [0, True])
+    check(f"continuous movement (X1, X2, X3): save stops after 3 attempts with ERROR 361, rc 2, destination empty "
+          f"[{cap_save}]",
+          len(cap_save) == 4 and cap_save[0] == 2
+          and "ERROR 361" in str(cap_save[1]) and "3 attempts" in str(cap_save[1])
+          and cap_save[2] == [] and cap_save[3] == 3)
+    check(f"continuous movement on empty find selection: rc 2 with 'changed meanwhile' [{cap_find}]",
+          len(cap_find) == 2 and cap_find[0] == 2
+          and "1 folder changed meanwhile" in str(cap_find[1]))
+    check(f".Bills added during warm candidate read: save bbcc -> ERROR 062, empty dir; --folder:INBOX/ saves "
+          f"[{bills_all} {bills_inbox}]",
+          len(bills_all) == 3 and bills_all[0] == 2
+          and "ERROR 062" in str(bills_all[1]) and bills_all[2] == []
+          and len(bills_inbox) == 3 and bills_inbox[0] == 0
+          and len(bi_files) == 1 and "[bbccee123456].eml" in str(bi_files[0]))
+    check(f"file replaced between head() and raw() in find: never pairs mail 1's From with mail 2's body "
+          f"[{head_swap}]",
+          len(head_swap) == 2 and head_swap[0] == 1
+          and "0 mails" in str(head_swap[1]))
 
 
 def t_save(w: World, check: Checks) -> None:
