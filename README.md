@@ -874,8 +874,11 @@ nothing leaves the host.
   The combined run's `--since last` reads from where the last
   `--since last go` that left nothing behind stopped (`QUEUE_DIR/stamp.state`;
   none yet: `STAMP_INTERVAL` + `STAMP_SETTLE` back). A second run finds
-  nothing. Copies outside my-mail -- an mbox on another disk, a backup --
-  stay unstamped, and `find` derives the same ID for them.
+  nothing. A run that makes no progress for `STAMP_STUCK_AFTER` (10m, reset
+  by each folder listed, mail read or copy written) ends itself, exit 1
+  (ERROR 362), leaving `stamp.state` untouched so the next run picks up
+  where it stopped. Copies outside my-mail -- an mbox on another disk, a
+  backup -- stay unstamped, and `find` derives the same ID for them.
 
   For a historical backfill, run `mailbox stamp --in archive --max-time 25m go`
   on the mailbox host. A time limit from 1 second to 30 minutes requires
@@ -1259,8 +1262,12 @@ you, status shows watch's last verdict with its time.
   last go` as `LOCAL_USER` every `STAMP_INTERVAL`, started as the archive's
   job is (`ARCHIVE_JOB_PROGRAM`: it reads the archive too), its stderr in
   the jobs' log -- a mail a client saved itself (Sent, Drafts: no `deliver`
-  saw it) gets its My-Mail-ID, each one a line in `STAMP_LOG`. `[ERR]` while
-  the archive's launcher is not ready.
+  saw it) gets its My-Mail-ID, each one a line in `STAMP_LOG`. A run that
+  makes no progress for `STAMP_STUCK_AFTER` (10m, reset on each folder, read
+  or stamped copy) ends itself, exit 1 (ERROR 362): launchd starts no other
+  while one runs, and the next run picks up safely where it stopped.
+  `watch`'s `jobs` row FAILs while the job's last exit code is not 0. `[ERR]`
+  while the archive's launcher is not ready.
 - dovecot's `[mailhost] DOVECOT_PASSWD` (`DOVECOT_PASSWD_OWNER`, 0440): one
   line per `DOVECOT` account, `<LOGIN>:<hash>:<uid>:<gid>::<home>::<extra>`
   -- `DOVECOT_USER`'s uid and home (or with its own `DOVECOT_MAIL` that

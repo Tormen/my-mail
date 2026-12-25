@@ -444,6 +444,11 @@ STAMP_LOG = {{log}}/{{user}}/my-mail/stamp.log
 # every 'mailbox stamp' leaves a mail that arrived less than this ago for a
 # later run: a draft its client may still save again
 STAMP_SETTLE = 1h
+# a 'mailbox stamp' run that makes no progress for this long -- a call into
+# a hung volume never returns -- ends itself with an ERROR, its work safe
+# for the next run; each folder listed, mail read or copy written starts
+# the time again
+STAMP_STUCK_AFTER = 10m
 # the archive (maildir++: .INCOMING, .OUTGOING) and where its copies wait
 # while it cannot be written (/backup not mounted)
 ARCHIVE = /backup/mail/archive
@@ -3140,10 +3145,10 @@ def jobs_of(c: Config) -> list[Job]:
     """my-mail's own jobs on this host, the mailbox host's too -- getmail's,
     archive's and stamp's from when --install-mailhost wrote their plists
     (before, no FAIL for a job not installed yet; getmail's predecessor is
-    JOBS_EXTRA's); archive's exits 1 while the archive refuses or hangs
-    -- JOBS_EXTRA's ('<label>:<interval>[:exit]') and, on the mailbox host,
-    the postfix master. A JOBS_EXTRA entry of another shape raises ValueError
-    naming it."""
+    JOBS_EXTRA's); archive's and stamp's exit 1 while the archive refuses or
+    hangs -- JOBS_EXTRA's ('<label>:<interval>[:exit]') and, on the mailbox
+    host, the postfix master. A JOBS_EXTRA entry of another shape raises
+    ValueError naming it."""
     pre = c.get("warn", "LAUNCHD_PREFIX")
     jobs = [Job(f"{pre}_flush", 300), Job(f"{pre}_heartbeat", DAY),
             Job(f"{pre}_watch", c.seconds("watch", "WATCH_INTERVAL"))]
@@ -3153,7 +3158,7 @@ def jobs_of(c: Config) -> list[Job]:
                  Job(f"{pre}_triage", c.seconds("triage", "TRIAGE_INTERVAL"))]
         for job in (Job(f"{pre}_getmail", c.seconds("mailhost", "FETCH_INTERVAL"), True, GM_FAILED),
                     Job(f"{pre}_archive", c.seconds("mailhost", "ARCHIVE_INTERVAL"), True),
-                    Job(f"{pre}_stamp", c.seconds("mailhost", "STAMP_INTERVAL"))):
+                    Job(f"{pre}_stamp", c.seconds("mailhost", "STAMP_INTERVAL"), True)):
             if (Path(c.get("warn", "LAUNCHD_DAEMON_DIR")) / f"{job.label}.plist").is_file():
                 jobs.append(job)
     for e in c.words("watch", "JOBS_EXTRA"):
@@ -3232,9 +3237,9 @@ def jobs_row(x: Look) -> Piece:
     """Every job of jobs_of() loaded, and run within max(2 x its interval,
     2 x WATCH_INTERVAL): launchd's run counter moved, or the job is running
     -- watch keeps per label the counter and when it last moved. The last
-    exit code counts only for ':exit' entries, getmail's job and the archive's
-    (flush exits 1 while a mail waits; --test-mail is the local row's) --
-    getmail's GM_FAILED
+    exit code counts only for ':exit' entries, getmail's job, the archive's
+    and stamp's (flush exits 1 while a mail waits; --test-mail is the local
+    row's) -- getmail's GM_FAILED
     is shown, no fault here: one run failed for an account or a message, which
     `fetch` and `fetch log` judge. Beside it, what my-mail's own
     jobs said on stderr since the last watch (jobs_err_part)."""
@@ -4755,27 +4760,32 @@ def ended_when_stuck(limit: int, stuck: Callable[[], Err]) -> Generator[Callable
     done'; LIMIT seconds without one, and the whole process ends with STUCK's
     ERROR line and exit status -- by os._exit from a thread, the only code
     still running. A lock it held is free then."""
-    step, done = threading.Event(), threading.Event()
+    done = threading.Event()
+    last: list[float] = [time.monotonic()]
+
+    def touch() -> None:
+        last[0] = time.monotonic()
 
     def watch() -> None:
-        while step.wait(limit):
-            step.clear()  # before DONE is read: a step set after it is seen by the next wait
-            if done.is_set():
-                return
-        rc = 1
-        try:
-            e = stuck()
-            rc = e.rc
-            print(e.line(), file=sys.stderr, flush=True)
-        finally:
-            os._exit(rc)
+        while not done.is_set():
+            left = limit - (time.monotonic() - last[0])
+            if left <= 0:
+                if done.is_set():
+                    return
+                rc = 1
+                try:
+                    e = stuck()
+                    rc = e.rc
+                    print(e.line(), file=sys.stderr, flush=True)
+                finally:
+                    os._exit(rc)
+            done.wait(left)
 
     threading.Thread(target=watch, daemon=True).start()
     try:
-        yield step.set
+        yield touch
     finally:
         done.set()
-        step.set()
 
 
 def archive_drain(c: Config, written: Callable[[], None] = lambda: None) -> int:
@@ -8867,15 +8877,17 @@ class Pacer:
 
 
 def settled_mails(path: Path, since: float, settled: float, out: Out, folder: str,
-                  pace: Pacer) -> tuple[list[Path], int]:
+                  pace: Pacer, moved: Callable[[], None] = lambda: None) -> tuple[list[Path], int]:
     """The mails of the maildir folder PATH that arrived from SINCE to SETTLED, and how many arrived later.
     Whenever PACE is due, one line says how far FOLDER got: a name without an arrival epoch costs a stat
     (arrived), so a cold disk lists a big folder for minutes."""
     def listing(n: int) -> None:
+        moved()
         if pace.due():
             out.say(f"{folder}: listed {num(n)} mail(s)")
 
     files = new_mail_files(path, since, listing)
+    moved()
     ready: list[Path] = []
     young = 0
     for n, f in enumerate(files):
@@ -8884,7 +8896,9 @@ def settled_mails(path: Path, since: float, settled: float, out: Out, folder: st
         try:
             late = arrived(f) > settled
         except FileNotFoundError:
+            moved()
             continue
+        moved()
         if late:
             young += 1
         else:
@@ -8892,7 +8906,8 @@ def settled_mails(path: Path, since: float, settled: float, out: Out, folder: st
     return ready, young
 
 
-def unstamped(files: list[Path], out: Out, folder: str, pace: Pacer) -> list[tuple[Path, str]]:
+def unstamped(files: list[Path], out: Out, folder: str, pace: Pacer,
+              moved: Callable[[], None] = lambda: None) -> list[tuple[Path, str]]:
     """FILES without a valid My-Mail-ID, each with the ID mail_id derives -- the whole mail read only for one
     whose header has no Message-ID either; a file gone meanwhile is left out. Whenever PACE is due, one line
     says how far FOLDER got."""
@@ -8906,7 +8921,9 @@ def unstamped(files: list[Path], out: Out, folder: str, pace: Pacer) -> list[tup
             if own_id(email.message_from_bytes(header_of(head))) is None:
                 found.append((f, ident(head, f.read_bytes)))
         except FileNotFoundError:
+            moved()
             continue
+        moved()
     return found
 
 
@@ -8923,7 +8940,7 @@ def maildir_now(f: Path) -> Path | None:
     return next(iter(sorted((f.parent.parent / "cur").glob(glob.escape(maildir_guid(f)) + ":*"))), None)
 
 
-def by_epoch(md: Path) -> dict[str, list[Path]]:
+def by_epoch(md: Path, moved: Callable[[], None] = lambda: None) -> dict[str, list[Path]]:
     """The files in cur/ and new/ of the maildir folder MD, by the arrival epoch their name starts with: listed
     once per folder, so stamped_copy looks for a stopped run's copy among the few mails of one second. A
     listing per mail made a run quadratic (2026-12-21, the archive's INCOMING: 105 379 mails, 8 a second,
@@ -8933,9 +8950,11 @@ def by_epoch(md: Path) -> dict[str, list[Path]]:
         try:
             with os.scandir(md / sub) as it:
                 for e in it:
+                    moved()
                     found.setdefault(e.name.split(".", 1)[0], []).append(Path(e.path))
         except FileNotFoundError:
             continue
+        moved()
     return found
 
 
@@ -8986,7 +9005,8 @@ def follow(old: Path, copy: Path) -> Path | None:
 
 
 def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], claimed: set[Path],
-                earlier: Mapping[str, list[Path]], note: Callable[[Path, str], None]) -> tuple[int, int]:
+                earlier: Mapping[str, list[Path]], note: Callable[[Path, str], None],
+                moved: Callable[[], None] = lambda: None) -> tuple[int, int]:
     """One round of FOLDER's MAILS: each written again stamped (stamped_copy; EARLIER: by_epoch of the
     folder), then -- through dovecot -- the old ones still there expunged and their copies checked: dovecot
     answers each with its ID, from then on from its cache. A mail a client changed meanwhile (a draft saved
@@ -8998,10 +9018,12 @@ def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], c
         now = maildir_now(old)  # moved new/ -> cur/ since it was listed
         if now is not None:
             copies.append((now, stamped_copy(now, mid, claimed, earlier), mid))
+        moved()
     if not copies:
         return 0, len(mails)
     there = {row.get("guid", "") for row in doveadm(out, d, "fetch", "guid", "mailbox", folder,
                                                        *or_terms("guid", [maildir_guid(o) for o, _, _ in copies]))}
+    moved()
     kept: list[tuple[Path, str]] = []
     drop: list[str] = []
     for old, copy, mid in copies:
@@ -9012,8 +9034,10 @@ def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], c
         else:
             out.det(f"{folder}: {mid}  {old.name} changed meanwhile -- its copy expunged")
             drop.append(maildir_guid(copy))
+        moved()
     assert drop, "an expunge without guids would empty the folder"
     doveadm(out, d, "expunge", "mailbox", folder, *or_terms("guid", drop))
+    moved()
     for new, mid in kept:
         note(new, mid)
     if not kept:
@@ -9021,6 +9045,7 @@ def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], c
     said = {row.get("guid", ""): row.get("hdr.my-mail-id", "").strip()
             for row in doveadm(out, d, "fetch", "guid hdr.my-mail-id", "mailbox", folder,
                                *or_terms("guid", [maildir_guid(c) for c, _ in kept]))}
+    moved()
     wrong = [f"{maildir_guid(c)} ({said.get(maildir_guid(c)) or 'none'}, not {mid})"
              for c, mid in kept if said.get(maildir_guid(c)) != mid]
     if wrong:
@@ -9100,11 +9125,12 @@ class StampCheckpoint:
 
 
 def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive", "maildir"],
-                   limit: int, settled: float) -> int:
+                   limit: int, settled: float, stuck_after: int = 0,
+                   stuck: Callable[[], Err] | None = None,
+                   on_at: Callable[[str], None] = lambda _s: None) -> int:
     """Backfill one store until the deadline, resuming after each completed batch."""
     queue = Path(conf.get("warn", "QUEUE_DIR"))
     state = queue / f"stamp-{scope}-backfill.json"
-    root = dove.root.resolve()
     phase = f"{scope}: waiting for the backfill lock"
     waiting = threading.Event()
 
@@ -9122,18 +9148,29 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
     try:
         signal.setitimer(signal.ITIMER_REAL, limit)
         progress.start()
-        with flocked(state.with_suffix(".lock"), out, "mailbox stamp", said=True):
+        guard = (ended_when_stuck(stuck_after, stuck) if stuck_after > 0 and stuck is not None
+                 else contextlib.nullcontext(lambda: None))
+        with flocked(state.with_suffix(".lock"), out, "mailbox stamp", said=True), guard as moved:
+            on_at(f"{scope} ({dove.root})")
+            if not dove.root.is_dir():
+                raise Err("331", f"mailbox stamp --in {scope}: {dove.root} is not a directory", 2)
+            root = dove.root.resolve()
+            moved()
             checkpoint = StampCheckpoint.load(state, root)
             if checkpoint.folder:
                 out.say(f"{scope}: resuming at {checkpoint.folder} after {num(checkpoint.examined)} examined")
-            for name, path in folders_of(root):
+            folders = folders_of(root)
+            moved()
+            for name, path in folders:
                 if checkpoint.folder and (name != "INBOX", name) < (checkpoint.folder != "INBOX", checkpoint.folder):
                     continue
                 where = f"{scope}:{name}"
+                on_at(f"{where} ({path})")
                 phase, unseen = f"{where}: listing mail files", None
                 out.say(phase)
                 cursor = checkpoint.guid if name == checkpoint.folder else ""
-                all_files = new_mail_files(path, 0)
+                all_files = new_mail_files(path, 0, lambda _n: moved())
+                moved()
                 files = sorted((f for f in all_files if maildir_guid(f) > cursor), key=maildir_guid)
                 unseen = len(files)
                 out.say(f"{where}: {num(unseen)} file(s) to examine in this folder")
@@ -9151,17 +9188,21 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
                             if arrived(f) <= settled:
                                 ready.append(f)
                         except FileNotFoundError:
+                            moved()
                             continue
-                    mails = unstamped(ready, out, where, pace)
+                        moved()
+                    mails = unstamped(ready, out, where, pace, moved)
                     stamped = changed = 0
                     if mails:
                         phase = f"{where}: stamping {num(len(mails))} mail(s)"
                         with flocked(queue / MAILBOX_CHANGE_LOCK, out, "mailbox stamp", said=True):
                             stamped, changed = stamp_round(out, dove, name, mails, claimed, earlier,
-                                                           lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"))
+                                                           lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"),
+                                                           moved)
                     checkpoint = StampCheckpoint(name, maildir_guid(batch[-1]), checkpoint.examined + len(batch),
                                                  checkpoint.stamped + stamped, checkpoint.changed + changed)
                     checkpoint.save(state, root)
+                    moved()
                     unseen -= len(batch)
                     if mails or pace.due():
                         out.say(f"{where}: {num(checkpoint.stamped)} stamped this pass, "
@@ -9244,37 +9285,57 @@ def cmd_mailbox_stamp(c: Callable[[], Config], out: Out, args: list[str]) -> int
             out.say(f"archive: not read -- no [account:archive] DOVECOT_MAIL for {conf.get('mailhost', 'ARCHIVE')}")
     line = ["mailbox", "stamp", *args]
     places = [(f"{where}:" if where else "", dove_of(conf, where, line)) for where in locations]
-    if scope is not None and not places[0][1].root.is_dir():
-        raise Err("331", f"mailbox stamp --in {scope}: {places[0][1].root} is not a directory", 2)
+    at = [""]
+    stuck_after = conf.seconds("mailhost", "STAMP_STUCK_AFTER")
+
+    def on_at(where: str) -> None:
+        at[0] = where
+
+    def stuck() -> Err:
+        where = f" at {at[0]}" if at[0] else ""
+        return Err("362", f"mailbox stamp: hangs{where}, no answer for [mailhost] STAMP_STUCK_AFTER "
+                          f"{conf.get('mailhost', 'STAMP_STUCK_AFTER')} -- this run ended itself; "
+                          f"the next run picks up where it stopped")
+
     if limit:
         assert scope is not None
-        return stamp_backfill(conf, out, places[0][1], scope, limit, settled)
+        return stamp_backfill(conf, out, places[0][1], scope, limit, settled, stuck_after, stuck, on_at)
     read, found, done, left, young = 0, 0, 0, 0, 0
     lock = Path(conf.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK
     pace = Pacer(STAMP_SAY_EVERY)
-    for prefix, d in places:
-        for name, path in folders_of(d.root):
-            ready, later = settled_mails(path, since, settled, out, f"{prefix}{name}", pace)
-            young += later
-            read += len(ready)
-            mails = unstamped(ready, out, f"{prefix}{name}", pace)
-            if not mails:
-                continue
-            found += len(mails)
-            out.say(f"{prefix}{name}: {num(len(mails))} mail(s) without My-Mail-ID")
-            for f, mid in mails:
-                out.det(f"{mid}  {f.name}")
-            if not go:
-                continue
-            claimed: set[Path] = set()
-            earlier = by_epoch(path)
-            where = f"{prefix}{name}"
-            for i in range(0, len(mails), STAMP_CHUNK):
-                with flocked(lock, out, "mailbox stamp"):
-                    n, k = stamp_round(out, d, name, mails[i:i + STAMP_CHUNK], claimed, earlier,
-                                       lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"))
-                done, left = done + n, left + k
-                out.say(f"{where}: {num(min(i + STAMP_CHUNK, len(mails)))} of {num(len(mails))} mail(s) done")
+    with ended_when_stuck(stuck_after, stuck) as moved:
+        if scope is not None:
+            on_at(f"{scope} ({places[0][1].root})")
+            if not places[0][1].root.is_dir():
+                raise Err("331", f"mailbox stamp --in {scope}: {places[0][1].root} is not a directory", 2)
+            moved()
+        for prefix, d in places:
+            on_at(f"{prefix.rstrip(':') or 'maildir'} ({d.root})")
+            folders = folders_of(d.root)
+            moved()
+            for name, path in folders:
+                where = f"{prefix}{name}"
+                on_at(f"{where} ({path})")
+                ready, later = settled_mails(path, since, settled, out, where, pace, moved)
+                young += later
+                read += len(ready)
+                mails = unstamped(ready, out, where, pace, moved)
+                if not mails:
+                    continue
+                found += len(mails)
+                out.say(f"{where}: {num(len(mails))} mail(s) without My-Mail-ID")
+                for f, mid in mails:
+                    out.det(f"{mid}  {f.name}")
+                if not go:
+                    continue
+                claimed: set[Path] = set()
+                earlier = by_epoch(path, moved)
+                for i in range(0, len(mails), STAMP_CHUNK):
+                    with flocked(lock, out, "mailbox stamp"):
+                        n, k = stamp_round(out, d, name, mails[i:i + STAMP_CHUNK], claimed, earlier,
+                                           lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"), moved)
+                    done, left = done + n, left + k
+                    out.say(f"{where}: {num(min(i + STAMP_CHUNK, len(mails)))} of {num(len(mails))} mail(s) done")
     if last and go and not left:
         mark = Path(conf.get("warn", "QUEUE_DIR")) / STAMP_MARK
         mark.parent.mkdir(parents=True, exist_ok=True)
@@ -23913,8 +23974,8 @@ def t_stamp_job(w: World, check: Checks) -> None:
           and "<key>StartInterval</key><integer>900</integer>" in txt
           and f"<key>StandardErrorPath</key><string>{err}</string>" in txt)
     jobs = {j.label: j for j in jobs_of(conf())}
-    check(f"stamp job: judged by the jobs row once installed, every 15m {jobs.get(label)}",
-          label in jobs and jobs[label].interval == 900)
+    check(f"stamp job: judged by the jobs row once installed, every 15m, exit checked {jobs.get(label)}",
+          label in jobs and jobs[label].interval == 900 and jobs[label].exit)
     ins, lines = items(both, True)
     check(f"stamp job, run again at once: nothing to change {lines}", not ins.changed and lines[1].startswith("[ ok ]"))
     direct = txt
@@ -27599,7 +27660,7 @@ class ObservedOut(mm.Out):
             heartbeat.set()
 
 
-def fake_round(_out, _dove, _folder, mails, _claimed, _earlier, _note):
+def fake_round(_out, _dove, _folder, mails, _claimed, _earlier, _note, _moved=None):
     rounds.append([f for f, _ in mails])
     if interrupt and mails[0][0] == third:
         if not heartbeat.wait(2):
@@ -27708,6 +27769,144 @@ def t_mailbox_stamp_last(w: World, check: Checks) -> None:
     r = w.run("mailbox", "stamp", "--since", "last", "go")
     check(f"stamp --since last: a mark without an epoch refused [{r.stderr!r}]",
           r.returncode == 2 and b"ERROR 329" in r.stderr and b"'yesterday'" in r.stderr)
+
+
+STAMP_STUCK_TEST: Final = """
+import os
+import sys
+import time
+
+import my_mail as mm
+
+how, fifo, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+real_folders, real_copy = mm.folders_of, mm.stamped_copy
+copies = []
+
+
+def hang(*_a, **_k):
+    os.open(fifo, os.O_WRONLY)  # no reader ever: blocks in the kernel, as a hung volume does
+
+
+def folders(md):
+    if how == "archive-scan" and str(md) == arch:
+        hang()
+    return real_folders(md)
+
+
+def copy(old, mid, claimed, earlier):
+    copies.append(old)
+    if how == "slow":
+        time.sleep(1.2)
+    if how == "second-copy" and len(copies) == 2:
+        hang()
+    done = real_copy(old, mid, claimed, earlier)
+    if how == "after-copy" and len(copies) == 1:
+        hang()
+    return done
+
+
+mm.folders_of = folders
+mm.stamped_copy = copy
+sys.argv = ["my-mail", "mailbox", "stamp", "--since", "last", "go"]
+mm.entry(sys.argv[0])
+"""
+
+
+def t_stamp_stuck(w: World, check: Checks) -> None:
+    """Derived from hub 2026-12-22 (the hung archive flush): the stamp job runs through the same launcher and
+    reads the same archive, so a hung volume must end the stamp run by itself (leaving stamp.state untouched
+    and any partial copy reusable) and fail watch's jobs row."""
+    real = shutil.which("doveadm") or "/opt/homebrew/bin/doveadm"
+    if not os.access(real, os.X_OK):
+        check("stamp stuck: SKIPPED -- no doveadm on this host, the test needs a real dovecot", True)
+        return
+    conf = jobs_world(w, True)
+    t = w.t
+    md, arch, mark = t / "md", t / "arch", t / "q" / STAMP_MARK
+    fifo = t / "hung-volume"
+    os.mkfifo(fifo)
+    md.mkdir(exist_ok=True)
+    arch.mkdir(exist_ok=True)
+    dconf = t / "dove.conf"
+    dconf.write_text(f"mail_location = maildir:{md}\nbase_dir = {t}/run\nssl = no\nlog_path = {t}/dove.log\n")
+    w.add_conf(f"[find]\nDOVEADM = {real} -c {dconf}\n"
+               f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}\n"
+               f"[mailhost]\nSTAMP_SETTLE = 0\nSTAMP_STUCK_AFTER = 2s\n"
+               f"[account:archive]\nDOVECOT_MAIL = maildir:{arch}\n")
+
+    def dv(loc: Path, *a: str) -> list[dict[str, str]]:
+        r = subprocess.run([real, "-c", str(dconf), "-o", f"mail_location=maildir:{loc}", "-f", "json", *a],
+                           capture_output=True, check=False)
+        return cast(list[dict[str, str]], json.loads(r.stdout or b"[]")) if r.returncode == 0 and r.stdout else []
+
+    def run_stuck(how: str) -> tuple[int | None, str]:
+        pr = subprocess.Popen([sys.executable, "-c", STAMP_STUCK_TEST, how, str(fifo), str(arch)],
+                              cwd=Path(__file__).resolve().parent, env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            o, e = pr.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pr.kill()
+            pr.communicate()
+            return None, "still hanging after 15s"
+        return pr.returncode, (o + e).decode()
+
+    now = int(time.time())
+    m1 = raw_mail("maildir one", mid="st1")
+    a1 = raw_mail("archive one", mid="st2")
+    md_put(md, f"{now - 10}.M1P1.hub", m1, "S", now - 10)
+    md_put(arch / ".INCOMING", f"{now - 10}.M2P1.hub", a1, None, now - 10)
+    rc, said = run_stuck("archive-scan")
+    check(f"stamp stuck on archive scan: ends by itself, exit 1, ERROR 362 naming archive and limit, mark not set "
+          f"[{rc} {said!r}]",
+          rc == 1 and "ERROR 362 [1]: my-mail: mailbox stamp: hangs at archive (" in said
+          and "STAMP_STUCK_AFTER 2s" in said and not mark.exists())
+    r = w.run("mailbox", "stamp", "--since", "last", "go")
+    m_ids = [x.get("hdr.my-mail-id", "").strip() for x in dv(md, "fetch", "hdr.my-mail-id", "mailbox", "INBOX", "all")]
+    a_ids = [x.get("hdr.my-mail-id", "").strip() for x in dv(arch, "fetch", "hdr.my-mail-id", "mailbox", "INCOMING", "all")]
+    check(f"...next run after archive-scan hang: stamps remaining mail once and sets mark [{r.returncode} {r.stderr!r} "
+          f"{m_ids} {a_ids}]",
+          r.returncode == 0 and m_ids == [mail_id(m1)] and a_ids == [mail_id(a1)] and mark.is_file())
+
+    before_mark = mark.read_text()
+    t2 = int(time.time())
+    a2 = raw_mail("archive two", mid="st3")
+    a3 = raw_mail("archive three", mid="st4")
+    md_put(arch / ".INCOMING", f"{t2}.M3P1.hub", a2, None, t2)
+    md_put(arch / ".INCOMING", f"{t2}.M4P1.hub", a3, None, t2)
+    rc, said = run_stuck("after-copy")
+    check(f"stamp stuck after writing copy: ends by itself, exit 1, ERROR 362, mark unchanged [{rc} {said!r}]",
+          rc == 1 and "ERROR 362 [1]: my-mail: mailbox stamp: hangs at archive:INCOMING (" in said
+          and "STAMP_STUCK_AFTER 2s" in said and mark.read_text() == before_mark)
+    r = w.run("mailbox", "stamp", "--since", "last", "go")
+    a_ids = sorted(x.get("hdr.my-mail-id", "").strip() for x in dv(arch, "fetch", "hdr.my-mail-id", "mailbox", "INCOMING", "all"))
+    check(f"...next run after copy hang: lock free, reuses partial copy (no duplicates), all 3 archive mails stamped "
+          f"[{r.returncode} {r.stderr!r} {a_ids}]",
+          r.returncode == 0 and a_ids == sorted([mail_id(a1), mail_id(a2), mail_id(a3)]))
+
+    t3 = int(time.time())
+    slow_ids: list[str] = []
+    for i in range(3):
+        raw = raw_mail(f"slow {i}", mid=f"slow{i}")
+        slow_ids.append(mail_id(raw))
+        md_put(md, f"{t3}.M{5 + i}P1.hub", raw, None, t3)
+    rc, said = run_stuck("slow")
+    m_ids = sorted(x.get("hdr.my-mail-id", "").strip() for x in dv(md, "fetch", "hdr.my-mail-id", "mailbox", "INBOX", "all"))
+    check(f"stamp slow (3 copies x 1.2s > 2s limit): keeps moving, not ended [{rc} {said!r} {m_ids}]",
+          rc == 0 and m_ids == sorted([mail_id(m1), *slow_ids]))
+
+    c = conf()
+    pre, plists = c.get("warn", "LAUNCHD_PREFIX"), Path(c.get("warn", "LAUNCHD_DAEMON_DIR"))
+    plists.mkdir(parents=True, exist_ok=True)
+    (plists / f"{pre}_stamp.plist").write_text("")
+    for j in (*JOBS_OWN, *JOBS_MBOX):
+        lc_job(w, f"{pre}_{j}", 3)
+    lc_job(w, "eu.test.getmail", 3)
+    lc_job(w, "com.apple.postfix.master", 0)
+    lc_job(w, f"{pre}_stamp", 3, "running", "1")  # next run hangs too: running, last one ended stuck
+    p = jobs_row(Look(c, Out(quiet=True), 1_000_000, 0, {}))
+    check(f"jobs: the stamp job, its last run ended as stuck -- FAIL naming it [{p.level} {p.text}]",
+          p.level == "FAIL" and p.text.startswith(f"{pre}_stamp: last exit code 1"))
 
 
 def archived(value: object) -> bytes:
@@ -28297,7 +28496,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "send_leak", "send_test_mail", "send_snitch",
                 *tr.TESTS, "dovecot_stale_new", "dovecot_log", "deliver_received", "duplicates_redated",
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
-                "stamp_backfill", "mailbox_stamp_last", "mailbox_locate", "mailbox_locate_resume",
+                "stamp_backfill", "mailbox_stamp_last", "stamp_stuck", "mailbox_locate", "mailbox_locate_resume",
          "mailbox_restore", "mailbox_restore_interrupt", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 
@@ -28507,7 +28706,9 @@ MAILBOX_HELP: Final = """\
                       reading (the job <LAUNCHD_PREFIX>_stamp's, every
                       STAMP_INTERVAL); --max-time with --in and go, without
                       --since: stop after 1s to 30m, report progress and
-                      continue from the last completed batch on the next run
+                      continue from the last completed batch on the next run;
+                      a run with no progress for STAMP_STUCK_AFTER (a hung
+                      volume) ends itself, exit 1, safe for the next run
   mailbox locate [<PATH>...]
                       MAILBOX HOST, as LOCAL_USER, only reads: the old mail
                       stores below each PATH (in the order given; none:
