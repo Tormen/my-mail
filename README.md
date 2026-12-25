@@ -1674,6 +1674,18 @@ GPL-3.0 -- see `LICENSE`.
 What outside sources taught, one entry per source, newest first. A source can change: each entry is what
 it said when it was read.
 
+### 2026-12-25 18:10  #FROM:dovecot 2.3.21.1 on hub, dovecot-info.log (Dec 17-25, 16,503 sessions, step f89f14)
+
+- Keeping pre-spawned `imap` workers (`service imap { process_min_avail = 5 }`)
+  avoids the macOS `SCM_RIGHTS` socket hand-over drop (2026-12-24 06:11) on TLS
+  logins because `imap-login` hands the fd to an already-waiting worker instead
+  of spawning one while the fd sits in flight.
+- Measured over 16,503 ended IMAP sessions (Dec 17 00:00 through Dec 25 18:10,
+  split at Dec 24 06:50 when `process_min_avail = 5` took effect):
+  `Disconnected: Connection closed (No commands sent) in=0` dropped from 7.2%
+  (695/9,718 self) and 7.9% (183/2,328 remote) before to 0.2% (5/2,451 self,
+  0 in the last 25 h) and 0.4% (8/2,004 remote) after.
+
 ### 2026-12-24 06:11  #FROM:a socket passed between processes (SCM_RIGHTS; macOS 27.0, Darwin 27.0.0, measured on hub)
 
 - A socket sent over a unix socket whose sender closes its own copy before
