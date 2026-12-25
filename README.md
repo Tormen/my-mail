@@ -256,7 +256,8 @@ instead of bouncing it.
   sorts where it arrived. When that fails the mail stays delivered, dated
   when it was stored, and the reason goes into `DELIVER_LOG`. When the archive is not
   there (`/backup` not mounted), refuses the write or is being written by
-  another process (`archive flush`, another `deliver`), the copy is queued and
+  another process (`archive flush`, another `deliver`), the copy is queued
+  (owner-only: `0700` folder, `0600` `.mail` files) and
   the next delivery the archive takes writes it first -- the mail is never
   held back. With `ARCHIVE_JOB_PROGRAM` set (macOS) every copy is queued and
   the archive's job writes it (the jobs, below); `status`'s `space` row

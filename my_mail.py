@@ -4973,8 +4973,11 @@ def archive(c: Config, data: bytes, mid: str) -> str:
         return f"archive: {mid} already there -- skipped"
 
     def queue(why: str) -> str:
-        aq.mkdir(parents=True, exist_ok=True)
-        write_atomic(aq / f"{int(time.time())}.{mid}.mail", data)
+        aq.parent.mkdir(parents=True, exist_ok=True)
+        aq.mkdir(mode=0o700, exist_ok=True)
+        if stat.S_IMODE(aq.lstat().st_mode) != 0o700:
+            os.chmod(aq, 0o700)
+        write_atomic(aq / f"{int(time.time())}.{mid}.mail", data, 0o600)
         return f"archive: {arch} {why} -- queued in {aq}"
 
     if c.get("mailhost", "ARCHIVE_JOB_PROGRAM"):
@@ -24828,16 +24831,32 @@ def t_archive_launcher(w: World, check: Checks) -> None:
     (w.t / "arch").mkdir()  # there and writable: only the setting keeps deliver out of it
     w.add_conf(f"[mailhost]\nARCHIVE_JOB_PROGRAM = {w.t}/my-fda-my-mail-archive\n")
     mail = b"Message-ID: <hub-1802@x>\nSubject: [hub] heartbeat\n\nb\n"
-    r = w.run("-V", "deliver", "--account", "local", stdin=mail)
+    r = subprocess.run([sys.executable, "-I", "-S", self_bin(), "-V", "deliver", "--account", "local"],
+                       env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)), input=mail,
+                       capture_output=True, check=False, timeout=60, umask=0o022)
+    aq = w.t / "aq"
     queued = [p for p in w.files("aq") if p.suffix == ".mail"]
     check(f"deliver, ARCHIVE_JOB_PROGRAM set, the archive there: exit 0, the copy queued for the launcher's job, "
           f"nothing written into the archive [{r.returncode} {r.stderr!r} {sorted(p.name for p in (w.t / 'arch').iterdir())}]",
           r.returncode == 0 and len(queued) == 1 and not any((w.t / "arch").iterdir())
           and b"left to the archive's job ([mailhost] ARCHIVE_JOB_PROGRAM)" in r.stderr + r.stdout)
+    check(f"archive-queue under umask 022: folder is 0700 and queued .mail is 0600 "
+          f"[{stat.S_IMODE(aq.lstat().st_mode):04o} {stat.S_IMODE(queued[0].lstat().st_mode):04o}]",
+          stat.S_IMODE(aq.lstat().st_mode) == 0o700 and stat.S_IMODE(queued[0].lstat().st_mode) == 0o600)
+    aq.chmod(0o750)
+    mail2 = b"Message-ID: <hub-1803@x>\nSubject: [hub] second\n\nb\n"
+    r2 = subprocess.run([sys.executable, "-I", "-S", self_bin(), "deliver", "--account", "local"],
+                        env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)), input=mail2,
+                        capture_output=True, check=False, timeout=60, umask=0o022)
+    queued2 = [p for p in w.files("aq") if p.suffix == ".mail"]
+    check(f"archive-queue existing 0750 folder under umask 022: tightened to 0700 and new .mail is 0600 "
+          f"[{r2.returncode} {stat.S_IMODE(aq.lstat().st_mode):04o} {[oct(stat.S_IMODE(p.lstat().st_mode)) for p in queued2]}]",
+          r2.returncode == 0 and len(queued2) == 2 and stat.S_IMODE(aq.lstat().st_mode) == 0o700
+          and all(stat.S_IMODE(p.lstat().st_mode) == 0o600 for p in queued2))
     f = w.run("archive", "flush")
-    check(f"archive flush (the launcher's job): the queued copy written into the archive, the queue empty "
+    check(f"archive flush (the launcher's job): the queued copies written into the archive, the queue empty "
           f"[{f.returncode} {f.stdout!r} {f.stderr!r}]",
-          f.returncode == 0 and len(w.files("arch/.INCOMING/new")) == 1
+          f.returncode == 0 and len(w.files("arch/.INCOMING/new")) == 2
           and not [p for p in w.files("aq") if p.suffix == ".mail"])
 
 
