@@ -286,10 +286,11 @@ SSH = ssh
 # writes the Little Snitch rules (macOS) the mailbox host's dovecot and dns
 # rows and `sieve` need (--install-mailhost); empty writes none
 LITTLE_SNITCH =
-# creates and grants the Full Disk Access launcher of the mailbox host's
-# dovecot job (macOS, --install-mailhost with [mailhost] DOVECOT_JOB_LABEL)
-# and of the *_JOB_PROGRAM launchers: my-fda by its absolute path; empty:
-# each row that needs a launcher fails, naming this key
+# creates the launchers of the mailbox host's dovecot job (macOS,
+# --install-mailhost with [mailhost] DOVECOT_JOB_LABEL) and of the
+# *_JOB_PROGRAM jobs, and grants Full Disk Access to those that need it:
+# my-fda by its absolute path; empty: each row that needs a launcher fails,
+# naming this key
 MY_FDA =
 # the my-load whose CPU budget the macOS jobs above wait in: they run as
 # `-Q --cpu-budget <VERB>` at priority 9; the local delivery test asks for
@@ -527,8 +528,9 @@ DOVECOT_CONF_DIR = /opt/homebrew/etc/dovecot
 DOVECOT_CONF_OWNER = root:mail
 DOVECONF = /opt/homebrew/bin/doveconf
 DOVEADM_BIN = /opt/homebrew/bin/doveadm
-# adopt this existing macOS LaunchDaemon and run it through its own
-# Full Disk Access launcher; empty leaves the job with its current owner
+# adopt this existing macOS LaunchDaemon and run it through its own my-fda
+# launcher, which holds the privacy grant its maildirs need (given at the
+# screen); empty leaves the job with its current owner
 DOVECOT_JOB_LABEL =
 # the program that job runs today (its first argument, absolute), which the
 # launcher then runs in its place (README, CONTRACTS): dovecot, or a wrapper
@@ -14854,7 +14856,9 @@ def install_dovecot_job_item(c: Config, ins: Install) -> None:
             or job.get("Label") != label or job.get("UserName", "root") != "root":
         ins.item(f"Dovecot's job {path} must run {target} ([mailhost] DOVECOT_JOB_TARGET) or {launcher} as root", lambda: False)
         return
-    if not launcher_ready(c, ins, "Dovecot", launcher, target):
+    # which grant it needs depends on where the maildirs lie (an external volume:
+    # Removable Volumes); the DOVECOT_CHECK_ACCOUNTS probes tell whether it is there
+    if not launcher_ready(c, ins, "Dovecot", launcher, target, full_disk=False):
         return
     job["ProgramArguments"] = [launcher, *cast("list[str]", argv)[1:]]
     if "Program" in job:
@@ -20705,7 +20709,9 @@ def t_dovecot_listen(w: World, check: Checks) -> None:
 
 
 def t_install_dovecot_job(w: World, check: Checks) -> None:
-    """The existing Dovecot LaunchDaemon keeps its settings through adoption."""
+    """The existing Dovecot LaunchDaemon keeps its settings through adoption,
+    its launcher's Full Disk Access switched off (hub, 2026-12-25: `grant 1d7db1
+    denied[0]`, the maildirs' volume granted instead)."""
     import plistlib
 
     if sys.platform != "darwin":
@@ -20729,9 +20735,9 @@ def t_install_dovecot_job(w: World, check: Checks) -> None:
     (t / "bootstrap-fails").touch()
     w.script("sbin/my-fda", f'case "$1" in\n'  # off JOB_PATH, as the site's sbin is on hub
                         f'create) echo "my-fda $*" >> "{t}/pf.log"; cp /usr/bin/true "{launcher}" ;;\n'
-                        f'-V) echo "dovecot  {target}  current[0a1b2c3d4e5f]  grant 123 allowed[2]'
+                        f'-V) echo "dovecot  {target}  current[0a1b2c3d4e5f]  grant 1d7db1 denied[0]'
                         f'  used by {label}  -  ({launcher})" ;;\n'  # my-fda 802e0ac's line, its source column too
-                        f'*) exit 1 ;; esac\n')
+                        f'*) echo "my-fda $*" >> "{t}/pf.log"; exit 1 ;; esac\n')
     w.script("launchctl", f'case "$1" in\n'
                            f'print) if [ -f "{t}/loaded" ]; then printf "\\tprogram = %s\\n" "$(cat "{t}/loaded")";\n'
                            f'       else echo "Could not find service" >&2; exit 113; fi ;;\n'
@@ -20745,7 +20751,7 @@ def t_install_dovecot_job(w: World, check: Checks) -> None:
     def install(ins: Install) -> bool:
         return install_mailhost(conf(), ins)
     _, lines = items(install, False)
-    check("Dovecot install check finds the missing Full Disk Access launcher and leaves the plist alone",
+    check("Dovecot install check finds the missing launcher and leaves the plist alone",
           any(line.startswith("[FIX]") and str(launcher) in line for line in lines)
           and plistlib.loads(path.read_bytes()) == original and not launcher.exists())
     first, lines = items(install, True)
@@ -20761,9 +20767,14 @@ def t_install_dovecot_job(w: World, check: Checks) -> None:
           f"[{[line for line in lines if line.startswith('[ERR]')]}]",
           second.n_err == 0 and w.read("loaded").strip() == str(launcher)
           and any(line.startswith("[done]") and label in line for line in lines))
-    last, _ = items(install, True)
+    last, lines = items(install, True)
     check("Dovecot install then changes nothing and keeps the existing launcher",
           not last.changed and w.read("pf.log").count("my-fda create") == 1)
+    mine = [line for line in lines if f"launcher {launcher} " in line]
+    check(f"Dovecot's launcher is ok with Full Disk Access off, and none is asked for {mine}",
+          len(mine) == 1 and mine[0].startswith("[ ok ]")
+          and "(its privacy grant: given at the screen)" in mine[0]
+          and "my-fda add" not in w.read("pf.log"))
 
 
 def t_install_dovecot_no_fda(w: World, check: Checks) -> None:

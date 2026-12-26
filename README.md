@@ -1303,9 +1303,9 @@ you, status shows watch's last verdict with its time.
 - dovecot's config from `[dovecot]`, into `[mailhost] DOVECOT_CONF_DIR`
   (DOVECOT).
 - Dovecot's existing macOS LaunchDaemon, when `[mailhost] DOVECOT_JOB_LABEL`
-  names it. The installer ensures it runs through its Full Disk Access
-  launcher and verifies the loaded program; without the label, that no Full
-  Disk Access grant names dovecot. See DOVECOT.
+  names it. The installer ensures it runs through its my-fda launcher and
+  verifies the loaded program; without the label, that no Full Disk Access
+  grant names dovecot. See DOVECOT.
 
 ## APPLE MAIL (this Mac)
 
@@ -1543,12 +1543,14 @@ status as a user shows that verdict with its time.
 
 On macOS, set `[mailhost] DOVECOT_JOB_LABEL` to the existing system
 LaunchDaemon's label. `--install-mailhost go` uses `my-fda` (`[warn]
-MY_FDA`, its absolute path) to create
-the job's launcher if missing and request Full Disk Access if needed. The
-launcher path is `DOVECOT_JOB_PROGRAM`. The job must already run as root
-`DOVECOT_JOB_TARGET` (CONTRACTS) or the
-launcher; the launcher then runs that program. The installer keeps its arguments,
-logs and limits, and reloads the job when the loaded program differs.
+MY_FDA`, its absolute path) to create the job's launcher if missing. It asks
+for no grant: the launcher needs the one its maildirs' place asks for (Removable
+Volumes on an external volume, Full Disk Access in a protected folder), given at
+the screen, in a rollout step; the `DOVECOT_CHECK_ACCOUNTS` probes show whether
+it is there. The launcher path is `DOVECOT_JOB_PROGRAM`. The job must already
+run as root `DOVECOT_JOB_TARGET` (CONTRACTS) or the launcher; the launcher then
+runs that program. The installer keeps its arguments, logs and limits, and
+reloads the job when the loaded program differs.
 With `DOVECOT_JOB_LABEL` empty no launcher runs dovecot, so `--install-mailhost`
 is an error while a Full Disk Access grant names dovecot itself (`my-fda
 list`): a Homebrew binary's grant breaks on upgrade. It names the row; take
