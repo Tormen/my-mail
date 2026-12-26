@@ -5406,13 +5406,13 @@ command line."""
 def redate(out: Out, d: Dove, late: list[Late]) -> int:
     """Each LATE mail's file time set to when its provider received it -- found
     in cur/ when a client moved it there meanwhile -- then dovecot's cached
-    received date of those mails dropped (doveadm mailbox cache remove):
+    received date of those mails dropped (doveadm mailbox cache remove, by UID):
     dovecot-lda caches it at delivery, and only a mail without it is read from
     the file again. Returns how many mails were dated; Err 088 when doveadm
     refuses."""
     done: dict[str, list[str]] = {}
     for x in late:
-        base = x.file.name.split(":", 1)[0]  # dovecot's guid of a maildir mail; a move to cur/ adds ':2,<flags>'
+        base = storage_id(x.file)  # a move to cur/ adds ':2,<flags>'
         for f in (x.file, *sorted((x.file.parent.parent / "cur").glob(glob.escape(base) + ":*"))):
             try:
                 os.utime(f, (x.received, x.received))
@@ -5420,11 +5420,12 @@ def redate(out: Out, d: Dove, late: list[Late]) -> int:
                 continue
             done.setdefault(x.folder, []).append(base)
             break
-    for folder, guids in done.items():
-        for i in range(0, len(guids), REDATE_CHUNK):
-            doveadm(out, d, "mailbox", "cache", "remove", "mailbox", folder,
-                    *or_terms("guid", guids[i:i + REDATE_CHUNK]))
-    return sum(len(g) for g in done.values())
+    for folder, dated in done.items():
+        known = dove_uids(out, d, folder)
+        uids = [known[s] for s in dated if s in known]  # one dovecot does not know has nothing cached
+        for i in range(0, len(uids), REDATE_CHUNK):
+            doveadm(out, d, "mailbox", "cache", "remove", "mailbox", folder, "uid", ",".join(uids[i:i + REDATE_CHUNK]))
+    return sum(len(s) for s in done.values())
 
 
 # =========================================================================
@@ -9091,6 +9092,14 @@ def doveadm(out: Out, d: Dove, *cmd: str) -> list[dict[str, str]]:
     return rows
 
 
+def dove_uids(out: Out, d: Dove, folder: str) -> dict[str, str]:
+    """FOLDER's mails as dovecot lists them now: the UID of each by its storage_id. A command that changes or
+    checks a mail names it by UID: a guid stays with a mail dovecot moves or copies, so it differs from the
+    file's name there, and two copies in one folder share it -- an expunge by guid removes both."""
+    return {row.get("storageid", ""): row.get("uid", "")
+            for row in doveadm(out, d, "fetch", "uid storageid", "mailbox", folder, "all")}
+
+
 def cmd_mailbox_change(c: Callable[[], Config], out: Out, verb: str, args: list[str]) -> int:
     """Mark mails read or move them to Trash through dovecot, safely repeatable."""
     synopsis = f"{SCRIPT_NAME} mailbox {verb} <FOLDER> <ID>..."
@@ -9298,8 +9307,9 @@ def unstamped(files: list[Path], out: Out, folder: str, pace: Pacer,
     return found
 
 
-def maildir_guid(f: Path) -> str:
-    """Dovecot's guid of a maildir mail: its file name before ':2,<flags>'."""
+def storage_id(f: Path) -> str:
+    """Dovecot's storageid of a maildir mail: its file name before ':2,<flags>'. Its guid too only until dovecot
+    moves or copies the mail (dove_uids)."""
     return f.name.split(":", 1)[0]
 
 
@@ -9308,7 +9318,7 @@ def maildir_now(f: Path) -> Path | None:
     sets; None: expunged or moved to another folder."""
     if f.exists():
         return f
-    return next(iter(sorted((f.parent.parent / "cur").glob(glob.escape(maildir_guid(f)) + ":*"))), None)
+    return next(iter(sorted((f.parent.parent / "cur").glob(glob.escape(storage_id(f)) + ":*"))), None)
 
 
 def by_epoch(md: Path, moved: Callable[[], None] = lambda: None) -> dict[str, list[Path]]:
@@ -9342,7 +9352,7 @@ def stamped_copy(old: Path, mid: str, claimed: set[Path], earlier: Mapping[str, 
     pattern = f"{epoch}.M*Q*.{mid}.*"
     for listed in sorted(p for p in earlier.get(str(epoch), []) if fnmatch.fnmatchcase(p.name, pattern)):
         f = maildir_now(listed)
-        if f is None or f in claimed or maildir_guid(f) == maildir_guid(old):
+        if f is None or f in claimed or storage_id(f) == storage_id(old):
             continue
         try:
             data = f.read_bytes()
@@ -9357,7 +9367,7 @@ def stamped_copy(old: Path, mid: str, claimed: set[Path], earlier: Mapping[str, 
     tmp.write_bytes(stamp(raw))
     os.chmod(tmp, stat.S_IMODE(st.st_mode))
     os.utime(tmp, (st.st_atime, st.st_mtime))
-    new = old.parent / (name + old.name[len(maildir_guid(old)):])
+    new = old.parent / (name + old.name[len(storage_id(old)):])
     os.replace(tmp, new)
     claimed.add(new)
     return new
@@ -9369,7 +9379,7 @@ def follow(old: Path, copy: Path) -> Path | None:
     now, have = maildir_now(old), maildir_now(copy)
     if now is None or have is None:
         return None
-    want = now.parent / (maildir_guid(have) + now.name[len(maildir_guid(now)):])
+    want = now.parent / (storage_id(have) + now.name[len(storage_id(now)):])
     if want != have:
         os.replace(have, want)
     return want
@@ -9379,10 +9389,10 @@ def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], c
                 earlier: Mapping[str, list[Path]], note: Callable[[Path, str], None],
                 moved: Callable[[], None] = lambda: None) -> tuple[int, int]:
     """One round of FOLDER's MAILS: each written again stamped (stamped_copy; EARLIER: by_epoch of the
-    folder), then -- through dovecot -- the old ones still there expunged and their copies checked: dovecot
-    answers each with its ID, from then on from its cache. A mail a client changed meanwhile (a draft saved
-    again: the old one expunged, a new one APPENDed) has its copy expunged; the next run reads the folder
-    again. NOTE: called with each stamped copy and its ID once its old one is expunged. Returns (stamped,
+    folder), then -- through dovecot, each by its UID (dove_uids) -- the old ones still there expunged and their
+    copies checked: dovecot answers each with its ID, from then on from its cache. A mail a client changed
+    meanwhile (a draft saved again: the old one expunged, a new one APPENDed) has its copy removed; the next run
+    reads the folder again. NOTE: called with each stamped copy and its ID once its old one is expunged. Returns (stamped,
     changed meanwhile); Err 328 when dovecot answers a copy with another ID or none."""
     copies: list[tuple[Path, Path, str]] = []
     for old, mid in mails:
@@ -9392,33 +9402,35 @@ def stamp_round(out: Out, d: Dove, folder: str, mails: list[tuple[Path, str]], c
         moved()
     if not copies:
         return 0, len(mails)
-    there = {row.get("guid", "") for row in doveadm(out, d, "fetch", "guid", "mailbox", folder,
-                                                       *or_terms("guid", [maildir_guid(o) for o, _, _ in copies]))}
+    uids = dove_uids(out, d, folder)
     moved()
-    kept: list[tuple[Path, str]] = []
+    kept: list[tuple[Path, str, str]] = []
     drop: list[str] = []
     for old, copy, mid in copies:
-        new = follow(old, copy) if maildir_guid(old) in there else None
-        if new is not None:
-            kept.append((new, mid))
-            drop.append(maildir_guid(old))
+        old_uid, uid = uids.get(storage_id(old)), uids.get(storage_id(copy))
+        new = follow(old, copy) if old_uid and uid else None
+        if new is not None and old_uid and uid:
+            kept.append((new, mid, uid))
+            drop.append(old_uid)
         else:
-            out.det(f"{folder}: {mid}  {old.name} changed meanwhile -- its copy expunged")
-            drop.append(maildir_guid(copy))
+            out.det(f"{folder}: {mid}  {old.name} changed meanwhile -- its copy removed")
+            if uid:
+                drop.append(uid)
+            elif (unlisted := maildir_now(copy)) is not None:
+                unlisted.unlink(missing_ok=True)
         moved()
-    assert drop, "an expunge without guids would empty the folder"
-    doveadm(out, d, "expunge", "mailbox", folder, *or_terms("guid", drop))
+    if drop:  # an expunge that names no mail would empty the folder
+        doveadm(out, d, "expunge", "mailbox", folder, "uid", ",".join(drop))
     moved()
-    for new, mid in kept:
+    for new, mid, _ in kept:
         note(new, mid)
     if not kept:
         return 0, len(mails)
-    said = {row.get("guid", ""): row.get("hdr.my-mail-id", "").strip()
-            for row in doveadm(out, d, "fetch", "guid hdr.my-mail-id", "mailbox", folder,
-                               *or_terms("guid", [maildir_guid(c) for c, _ in kept]))}
+    said = {row.get("uid", ""): row.get("hdr.my-mail-id", "").strip()
+            for row in doveadm(out, d, "fetch", "uid hdr.my-mail-id", "mailbox", folder,
+                               "uid", ",".join(uid for _, _, uid in kept))}
     moved()
-    wrong = [f"{maildir_guid(c)} ({said.get(maildir_guid(c)) or 'none'}, not {mid})"
-             for c, mid in kept if said.get(maildir_guid(c)) != mid]
+    wrong = [f"{storage_id(c)} ({said.get(uid) or 'none'}, not {mid})" for c, mid, uid in kept if said.get(uid) != mid]
     if wrong:
         raise Err("328", f"mailbox stamp: {folder}: dovecot answers {len(wrong)} of {len(kept)} stamped mail(s) "
                          f"with another ID than the one derived: {', '.join(wrong[:SHOWN_MAX])} -- their old "
@@ -9463,10 +9475,10 @@ class StampTimeUp(Exception):
 
 @dataclass(frozen=True)
 class StampCheckpoint:
-    """Last examined GUID and counts for one pass through a store."""
+    """The last mail examined (its storage_id) and the counts for one pass through a store."""
 
     folder: str = ""
-    guid: str = ""
+    storage_id: str = ""
     examined: int = 0
     stamped: int = 0
     changed: int = 0
@@ -9482,16 +9494,16 @@ class StampCheckpoint:
             raise Err("347", f"mailbox stamp: invalid checkpoint {path}: {exc}", 2) from exc
         fields = cast(list[object], data) if isinstance(data, list) else []
         if len(fields) == 6:
-            source, folder, guid, examined, stamped, changed = fields
-            if (source == str(root) and isinstance(folder, str) and isinstance(guid, str)
+            source, folder, last, examined, stamped, changed = fields
+            if (source == str(root) and isinstance(folder, str) and isinstance(last, str)
                     and type(examined) is int and type(stamped) is int and type(changed) is int
                     and 0 <= stamped + changed <= examined and min(stamped, changed) >= 0):
-                return cls(folder, guid, examined, stamped, changed)
+                return cls(folder, last, examined, stamped, changed)
         raise Err("347", f"mailbox stamp: {path} is invalid or belongs to a different maildir than {root}", 2)
 
     def save(self, path: Path, root: Path) -> None:
         """Commit completed work after the Dovecot checks have passed."""
-        write_atomic(path, json.dumps([str(root), self.folder, self.guid, self.examined,
+        write_atomic(path, json.dumps([str(root), self.folder, self.storage_id, self.examined,
                                       self.stamped, self.changed]).encode() + b"\n")
 
 
@@ -9538,10 +9550,10 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
                 on_at(f"{where} ({path})")
                 phase, unseen = f"{where}: listing mail files", None
                 out.say(phase)
-                cursor = checkpoint.guid if name == checkpoint.folder else ""
+                cursor = checkpoint.storage_id if name == checkpoint.folder else ""
                 all_files = new_mail_files(path, 0, lambda _n: moved())
                 moved()
-                files = sorted((f for f in all_files if maildir_guid(f) > cursor), key=maildir_guid)
+                files = sorted((f for f in all_files if storage_id(f) > cursor), key=storage_id)
                 unseen = len(files)
                 out.say(f"{where}: {num(unseen)} file(s) to examine in this folder")
                 earlier: dict[str, list[Path]] = {}
@@ -9569,7 +9581,7 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
                             stamped, changed = stamp_round(out, dove, name, mails, claimed, earlier,
                                                            lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"),
                                                            moved)
-                    checkpoint = StampCheckpoint(name, maildir_guid(batch[-1]), checkpoint.examined + len(batch),
+                    checkpoint = StampCheckpoint(name, storage_id(batch[-1]), checkpoint.examined + len(batch),
                                                  checkpoint.stamped + stamped, checkpoint.changed + changed)
                     checkpoint.save(state, root)
                     moved()
@@ -28510,11 +28522,18 @@ LATE_RECEIVED: Final = calendar.timegm((2026, 12, 10, 21, 12, 4, 0, 0, 0))  # th
 
 
 def redate_world(w: World) -> None:
-    """A doveadm logging its argv in doveadm.calls and answering no rows; refusing while dove-refuse exists.
-    An account fetched from pop3.mbox.test, and this host the mailbox host."""
+    """A doveadm logging its argv in doveadm.calls and answering a listing with Mine.commercial's files, UIDs 1, 2,
+    ... in new/ then cur/, anything else with no rows; refusing while dove-refuse exists. An account fetched from
+    pop3.mbox.test, and this host the mailbox host."""
     w.script("doveadm", f'echo "$*" >> "{w.t}/doveadm.calls"\n'
                         f'[ -e "{w.t}/dove-refuse" ] && {{ echo "Error: Mailbox Mine.commercial: refused" >&2; exit 67; }}\n'
-                        "echo '[]'\n")
+                        'case "$*" in *" fetch uid storageid "*) ;; *) echo "[]"; exit ;; esac\n'
+                        "n=0; sep=''; printf '['\n"
+                        f'for f in "{w.t}/md/.Mine.commercial/new"/* "{w.t}/md/.Mine.commercial/cur"/*; do\n'
+                        '  [ -e "$f" ] || continue\n'
+                        '  n=$((n + 1)); f=${f##*/}\n'
+                        """  printf '%s{"uid":"%s","storageid":"%s"}' "$sep" "$n" "${f%%:*}"; sep=,\n"""
+                        "done\necho ']'\n")
     w.add_conf(f"[account:mbox]\nPOP3_HOST = pop3.mbox.test\n[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
 
 
@@ -28530,9 +28549,10 @@ def t_deliver_received(w: World, check: Checks) -> None:
           f"getmail's), not when getmail fetched it, nor now [rc {r.returncode}; "
           f"{[int(p.stat().st_mtime) for p in f]} = {LATE_RECEIVED}?]",
           r.returncode == 0 and not r.stderr and len(f) == 1 and int(f[0].stat().st_mtime) == LATE_RECEIVED)
-    check(f"deliver: its cached received date dropped in its folder, by its guid [{calls.strip()}]",
-          len(f) == 1 and calls == f"-c {w.t}/dovecot/{DC_USER} -f json mailbox cache remove mailbox "
-                                    f"Mine.commercial ( guid {f[0].name} )\n")
+    dove = f"-c {w.t}/dovecot/{DC_USER} -f json"
+    check(f"deliver: its cached received date dropped in its folder, by its UID [{calls.strip()}]",
+          len(f) == 1 and calls == f"{dove} fetch uid storageid mailbox Mine.commercial all\n"
+                                   f"{dove} mailbox cache remove mailbox Mine.commercial uid 1\n")
     live = ("Received: from mx.other.test (mx.other.test [192.0.2.9]) by imap.corp.test (Postfix)\n"
             " with ESMTPS id 9XYZ; Thu, 10 Dec 2026 22:12:04 +0100\n"
             "From: a@other.test\nMessage-ID: <live@other.test>\nSubject: live\n\nbody\n")
@@ -28593,12 +28613,13 @@ def t_mailbox_redate(w: World, check: Checks) -> None:
           f"before D and the one with no fetch line untouched [{o!r} {times()} {w.read('doveadm.calls')!r}]",
           r.returncode == 0 and "1 of 2 mail(s) read dated when their provider received them" in o
           and "(Mail: Mailbox > Rebuild)" in o and times() == [LATE_RECEIVED, now - 3 * 86400, now - 60]
-          and w.read("doveadm.calls") == f"-c {w.t}/dove.conf -f json mailbox cache remove mailbox Mine.commercial "
-                                         f"( guid {late.name.split(':')[0]} )\n")
+          and w.read("doveadm.calls") == f"-c {w.t}/dove.conf -f json fetch uid storageid mailbox Mine.commercial all\n"
+                                         f"-c {w.t}/dove.conf -f json mailbox cache remove mailbox Mine.commercial "
+                                         f"uid {sorted((before.name, late.name)).index(late.name) + 1}\n")
     r = w.run("mailbox", "redate", "--since", since, "go")
     check(f"redate go again: nothing left to date, doveadm not called again [{r.stdout!r}]",
           r.returncode == 0 and r.stdout.decode().strip() == "none of 2 mail(s) read is stored later than received"
-          and w.read("doveadm.calls").count("\n") == 1)
+          and w.read("doveadm.calls").count("\n") == 2)
     r = w.run("mailbox", "redate", "--since", "yesterday")
     check(f"redate --since yesterday: refused, D's forms named [{r.stderr!r}]",
           r.returncode == 2 and b"ERROR 306" in r.stderr and b"2026-12-14 (that day)" in r.stderr)
@@ -28652,7 +28673,7 @@ def t_mailbox_stamp(w: World, check: Checks) -> None:
     md_put(md / ".Mine.ich", f"1700000005.M9P9Q0.{mail_id(m4)}.{host}", stamp(m4), None, 1_700_000_005)
     (t / "d2.eml").write_bytes(d2)
     # a client saving the draft again while stamp runs: v2 APPENDed, v1 expunged -- at stamp's look at Drafts
-    w.script("dvw", f'case "$*" in *"fetch guid mailbox Drafts"*) if [ -e "{t}/edit" ]; then rm -f "{t}/edit"\n'
+    w.script("dvw", f'case "$*" in *"fetch uid storageid mailbox Drafts"*) if [ -e "{t}/edit" ]; then rm -f "{t}/edit"\n'
                     f'  "{real}" -c "{conf}" save -m Drafts < "{t}/d2.eml" >&2\n'
                     f'  "{real}" -c "{conf}" expunge mailbox Drafts guid 1700000004.M4P1.hub >&2; fi ;; esac\n'
                     f'exec "{real}" "$@"\n')
@@ -28686,7 +28707,7 @@ def t_mailbox_stamp(w: World, check: Checks) -> None:
     for p, mode in new.items():
         os.chmod(p, mode)
     check(f"stamp go: dovecot answers each stamped mail's ID from its cache, its file unreadable [{cached}]",
-          len(new) == 4 and all(cached.get(maildir_guid(p)) == own_id(email.message_from_bytes(
+          len(new) == 4 and all(cached.get(storage_id(p)) == own_id(email.message_from_bytes(
               header_of(p.read_bytes()))) for p in new))
     after = rows()
 
@@ -28925,7 +28946,7 @@ mm.stamp_round = fake_round
 rc = mm.stamp_backfill(conf, ObservedOut(), dove, "archive", 1500, 1_800_000_000)
 cut = mm.StampCheckpoint.load(state, root)
 assert rc == 0 and heartbeat.is_set() and "time limit reached" in capture.getvalue()
-assert cut == mm.StampCheckpoint("Trash", mm.maildir_guid(second), 2, 2, 0), cut
+assert cut == mm.StampCheckpoint("Trash", mm.storage_id(second), 2, 2, 0), cut
 assert b"My-Mail-ID:" not in third.read_bytes()
 interrupt = False
 rc = mm.stamp_backfill(conf, ObservedOut(), dove, "archive", 1500, 1_800_000_000)
@@ -29017,6 +29038,81 @@ def t_mailbox_stamp_last(w: World, check: Checks) -> None:
     r = w.run("mailbox", "stamp", "--since", "last", "go")
     check(f"stamp --since last: a mark without an epoch refused [{r.stderr!r}]",
           r.returncode == 2 and b"ERROR 329" in r.stderr and b"'yesterday'" in r.stderr)
+
+
+def t_mailbox_guid_kept(w: World, check: Checks) -> None:
+    """A mail dovecot copied keeps its guid under a new file name (hub, 2026-12-24: 199 such mails in Junk; each
+    run of the job wrote and expunged a copy of each, 'changed meanwhile', and the mark stood still for two
+    days)."""
+    real = shutil.which("doveadm") or "/opt/homebrew/bin/doveadm"
+    if not os.access(real, os.X_OK):
+        check("mailbox guid kept: SKIPPED -- no doveadm on this host, the test needs a real dovecot", True)
+        return
+    t = w.t
+    md, mark = t / "md", t / "q" / STAMP_MARK
+    conf = t / "dove.conf"
+    conf.write_text(f"mail_location = maildir:{md}\nbase_dir = {t}/run\nssl = no\nlog_path = {t}/dove.log\n")
+    w.add_conf(f"[find]\nDOVEADM = {real} -c {conf}\n[account:mbox]\nPOP3_HOST = pop3.mbox.test\n"
+               f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}\n[mailhost]\nSTAMP_SETTLE = 0")
+
+    def dv(*a: str, data: bytes = b"") -> list[dict[str, str]]:
+        r = subprocess.run([real, "-c", str(conf), "-f", "json", *a], input=data, capture_output=True, check=False)
+        return cast(list[dict[str, str]], json.loads(r.stdout or b"[]")) if r.returncode == 0 and r.stdout else []
+
+    def rows(folder: str) -> list[dict[str, str]]:
+        return dv("fetch", "uid guid storageid flags date.received hdr.my-mail-id", "mailbox", folder, "all")
+
+    def ids(found: list[dict[str, str]]) -> list[str]:
+        return [x.get("hdr.my-mail-id", "").strip() for x in found]
+
+    def flags(x: dict[str, str]) -> set[str]:
+        return set(x.get("flags", "").split()) - {"\\Recent"}
+
+    def recopied(folder: str) -> list[dict[str, str]]:
+        """FOLDER's one mail replaced by dovecot's copy of it: the name is taken, so the copy gets a new one."""
+        dv("copy", folder, "mailbox", folder, "all")
+        dv("expunge", "mailbox", folder, "uid", "1")
+        return rows(folder)
+
+    for folder in ("Junk", "Trash", "Mine.commercial"):
+        dv("mailbox", "create", folder)
+    spam = raw_mail("spam")
+    dv("save", "-m", "Junk", data=spam)
+    dv("flags", "add", "\\Seen \\Flagged $Label1", "mailbox", "Junk", "all")
+    before = recopied("Junk")
+    check(f"guid kept: given -- dovecot kept the copied mail's guid, which is not its file's name [{before}]",
+          len(before) == 1 and before[0]["guid"] != before[0]["storageid"])
+    r = w.run("mailbox", "stamp", "--since", "last", "go")
+    after = rows("Junk")
+    check(f"stamp --since last go: a mail with another guid than its name stamped, the old one expunged, flags and received date kept, the "
+          f"mark set [{r.stdout.decode()!r} {r.stderr!r} {before} -> {after}]",
+          r.returncode == 0 and b"1 of 1 mail(s) without My-Mail-ID stamped" in r.stdout and mark.is_file()
+          and ids(after) == [mail_id(spam)] and flags(after[0]) == flags(before[0]) != set()
+          and after[0]["date.received"] == before[0]["date.received"])
+    r = w.run("mailbox", "stamp", "--since", "last", "go")
+    check(f"...the next run: nothing left to stamp, the folder's one mail keeps its UID [{r.stdout.decode()!r} "
+          f"{rows('Junk')}]", r.returncode == 0 and r.stdout.decode().splitlines()[-1].startswith("none of ")
+          and [x["uid"] for x in rows("Junk")] == [x["uid"] for x in after])
+
+    twice = raw_mail("copied in its own folder")
+    dv("save", "-m", "Trash", data=twice)
+    dv("copy", "Trash", "mailbox", "Trash", "all")
+    before = rows("Trash")
+    check(f"guid shared: given -- two mails of one guid in one folder, one of them the first one's file name [{before}]",
+          len(before) == 2 and before[0]["guid"] == before[1]["guid"] == before[0]["storageid"])
+    r = w.run("mailbox", "stamp", "--in", "maildir", "go")
+    after = rows("Trash")
+    check(f"stamp go: ADVERSARIAL: both copies stamped, neither expunged with the other [{r.stdout.decode()!r} "
+          f"{r.stderr!r} {after}]", r.returncode == 0 and ids(after) == [mail_id(twice)] * 2)
+
+    dv("save", "-m", "Mine.commercial", data=LATE_MAIL.format("recopied").encode())
+    before = recopied("Mine.commercial")  # its received date read: dovecot caches it
+    r = w.run("mailbox", "redate", "go")
+    after = dv("fetch", "date.received.unixtime", "mailbox", "Mine.commercial", "all")
+    check(f"redate go: the cached received date of a mail with another guid than its name dropped, its provider's time "
+          f"{LATE_RECEIVED} [{r.stdout.decode()!r} {r.stderr!r} {before} -> {after}]",
+          r.returncode == 0 and len(before) == 1 and before[0]["guid"] != before[0]["storageid"]
+          and [x.get("date.received.unixtime") for x in after] == [str(LATE_RECEIVED)])
 
 
 STAMP_STUCK_TEST: Final = """
@@ -29811,7 +29907,8 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "send_leak", "send_test_mail", "send_snitch",
                 *tr.TESTS, "dovecot_stale_new", "dovecot_log", "deliver_received", "duplicates_redated",
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
-                "stamp_backfill", "mailbox_stamp_last", "stamp_stuck", "mailbox_locate", "mailbox_locate_resume",
+                "stamp_backfill", "mailbox_stamp_last", "mailbox_guid_kept", "stamp_stuck", "mailbox_locate",
+                "mailbox_locate_resume",
          "mailbox_restore", "mailbox_restore_interrupt", "mailbox_restore_memory", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 

@@ -19,3 +19,7 @@ refresh_copies	password-reset	password set's last step, run as a child: dovecot'
 cmd_mailbox_stamp	mailbox-stamp	the combined preview and stamp preserve mail flags and received dates
 cmd_mailbox_stamp	mailbox-stamp-scope	stamp one store at a time without advancing the scheduled watermark
 cmd_mailbox_stamp	mailbox-stamp-last	the scheduled job stamps newly arrived Sent and Drafts
+cmd_mailbox_stamp	mailbox-guid-kept	a mail dovecot copied has another guid than its file's name: stamped, not left behind
+stamp_round	mailbox-guid-kept	each mail named to dovecot by its UID: a copy sharing the guid is not expunged with it
+dove_uids	mailbox-guid-kept	the UID of each mail by its file's name
+redate	mailbox-guid-kept	the cached received date of a mail dovecot copied is dropped too

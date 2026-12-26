@@ -1678,6 +1678,17 @@ GPL-3.0 -- see `LICENSE`.
 What outside sources taught, one entry per source, newest first. A source can change: each entry is what
 it said when it was read.
 
+### 2026-12-26 10:10  #FROM:doveadm 2.3.21.1 (observed on hub: a scratch maildir, and the dovecot-uidlist of a folder in use)
+
+- `storageid` is a maildir mail's file name before `:2,`, `,S=..,W=..`
+  included. Its `guid` is the same only until dovecot copies the mail: when
+  the copy gets a new file name (its old one is taken in that folder), it
+  keeps the original's guid, as a `G<guid>` record in `dovecot-uidlist`.
+- `expunge guid X` removes every mail of the folder that has the guid X, a
+  mail and its copy together. `expunge mailbox <F> uid 1,2` and `mailbox
+  cache remove mailbox <F> uid 1,2` reach exactly the mails named.
+- `fetch "uid storageid" mailbox <F> all` over 100 000 mails: 1.6-2.9 s.
+
 ### 2026-12-25 18:10  #FROM:dovecot 2.3.21.1 on hub, dovecot-info.log (Dec 17-25, 16,503 sessions, step f89f14)
 
 - Keeping pre-spawned `imap` workers (`service imap { process_min_avail = 5 }`)
@@ -1852,8 +1863,6 @@ it said when it was read.
   remove mailbox <F> ( guid X OR guid Y )` drops it (`[{"mailbox": ...,
   "result":"ok"}]`, rc 0; no match: `[]`, rc 0), and the next read takes
   the mtime.
-- A maildir mail's guid is its file name before `:2,`, `,S=..,W=..`
-  included.
 - getmail writes its own `Received: from <POP3 host> ... with POP3-SSL
   getmail6 ...; <fetch time>` on top: the provider's time is the line
   below it.
