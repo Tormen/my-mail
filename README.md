@@ -894,7 +894,8 @@ nothing leaves the host.
   `--since last go` that left nothing behind stopped (`QUEUE_DIR/stamp.state`;
   none yet: `STAMP_INTERVAL` + `STAMP_SETTLE` back). A second run finds
   nothing. A run that makes no progress for `STAMP_STUCK_AFTER` (10m, reset
-  by each folder listed, mail read or copy written) ends itself, exit 1
+  by each folder listed, mail read or copy written), or whose call into a
+  hung volume is broken off once the hang is cleared, ends itself, exit 1
   (ERROR 362), leaving `stamp.state` untouched so the next run picks up
   where it stopped. Copies outside my-mail -- an mbox on another disk, a
   backup -- stay unstamped, and `find` derives the same ID for them.
@@ -1278,8 +1279,9 @@ you, status shows watch's last verdict with its time.
   then); it exits 1 (ERROR 313) while the archive refuses, the copies kept
   queued. A flush the archive's volume gives no answer for
   `ARCHIVE_FLUSH_STUCK_AFTER` (10m, started again by each copy written; not
-  while it waits for the lock) ends itself, exit 1 (ERROR 356): launchd
-  starts no other while one runs. The next run writes the copies, none twice.
+  while it waits for the lock), or whose call into it is broken off once the
+  hang is cleared, ends itself, exit 1 (ERROR 356): launchd starts no other
+  while one runs. The next run writes the copies, none twice.
   `watch`'s `jobs` row FAILs while the job's last exit code is not 0.
 - the stamp job `<LAUNCHD_PREFIX>_stamp`: `my-mail mailbox stamp --since
   last go` as `LOCAL_USER` every `STAMP_INTERVAL`, started as the archive's
@@ -1287,8 +1289,8 @@ you, status shows watch's last verdict with its time.
   the jobs' log -- a mail a client saved itself (Sent, Drafts: no `deliver`
   saw it) gets its My-Mail-ID, each one a line in `STAMP_LOG`. A run that
   makes no progress for `STAMP_STUCK_AFTER` (10m, reset on each folder, read
-  or stamped copy) ends itself, exit 1 (ERROR 362): launchd starts no other
-  while one runs, and the next run picks up safely where it stopped.
+  or stamped copy), or whose call into a hung volume is broken off, ends
+  itself, exit 1 (ERROR 362): launchd starts no other while one runs, and the next run picks up safely where it stopped.
   `watch`'s `jobs` row FAILs while the job's last exit code is not 0. `[ERR]`
   while the archive's launcher is not ready.
 - dovecot's `[mailhost] DOVECOT_PASSWD` (`DOVECOT_PASSWD_OWNER`, 0440): one

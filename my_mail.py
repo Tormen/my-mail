@@ -454,7 +454,7 @@ STAMP_SETTLE = 1h
 # a 'mailbox stamp' run that makes no progress for this long -- a call into
 # a hung volume never returns -- ends itself with an ERROR, its work safe
 # for the next run; each folder listed, mail read or copy written starts
-# the time again
+# the time again. A call broken off once the hang is cleared: the same ERROR
 STAMP_STUCK_AFTER = 10m
 # the archive (maildir++: .INCOMING, .OUTGOING) and where its copies wait
 # while it cannot be written (/backup not mounted)
@@ -467,7 +467,8 @@ ARCHIVE_QUEUE = {{data}}/{{user}}/my-mail/archive-queue
 ARCHIVE_INTERVAL = 15m
 # an 'archive flush' whose archive answers nothing for this long -- a call into
 # a hung volume never returns -- ends itself with an ERROR, its copies kept
-# queued for the next run; each copy written starts the time again
+# queued for the next run; each copy written starts the time again. A call
+# broken off once the hang is cleared: the same ERROR
 ARCHIVE_FLUSH_STUCK_AFTER = 10m
 # the my-fda launcher it starts, which drops to LOCAL_USER:DELIVER_GROUP and
 # holds the volume's grant (Removable Volumes: one click at the screen, in
@@ -4899,12 +4900,15 @@ def archive_held(c: Config, wait: bool = True) -> Generator[bool, None, None]:
 
 
 @contextlib.contextmanager
-def ended_when_stuck(limit: int, stuck: Callable[[], Err]) -> Generator[Callable[[], None], None, None]:
-    """Work on a volume that may hang: a call into it then never returns, so
-    no exception reaches it. Yields the function that says 'one more step
-    done'; LIMIT seconds without one, and the whole process ends with STUCK's
-    ERROR line and exit status -- by os._exit from a thread, the only code
-    still running. A lock it held is free then."""
+def ended_when_stuck(c: Config, key: str, stuck: Callable[[str], Err]) -> Generator[Callable[[], None], None, None]:
+    """Work on a volume that may hang. A call into it then either never
+    returns, or is broken off once the hang is cleared (InterruptedError: hub
+    2026-12-26, os.scandir of the archive); STUCK makes the Err for both from
+    the words saying which it was. Yields the function that says 'one more
+    step done'; [mailhost] KEY's time without one, and the whole process ends
+    with that ERROR line and exit status -- by os._exit from a thread, the
+    only code still running. A lock it held is free then."""
+    limit = c.seconds("mailhost", key)
     done = threading.Event()
     last: list[float] = [time.monotonic()]
 
@@ -4919,7 +4923,7 @@ def ended_when_stuck(limit: int, stuck: Callable[[], Err]) -> Generator[Callable
                     return
                 rc = 1
                 try:
-                    e = stuck()
+                    e = stuck(f"no answer for [mailhost] {key} {c.get('mailhost', key)}")
                     rc = e.rc
                     print(e.line(), file=sys.stderr, flush=True)
                 finally:
@@ -4929,6 +4933,8 @@ def ended_when_stuck(limit: int, stuck: Callable[[], Err]) -> Generator[Callable
     threading.Thread(target=watch, daemon=True).start()
     try:
         yield touch
+    except InterruptedError as e:
+        raise stuck(f"a call into it broke off ({e})") from e
     finally:
         done.set()
 
@@ -5007,9 +5013,9 @@ def cmd_archive(c: Config, out: Out, args: list[str]) -> int:
     the archive still has to take a write (a temp file, gone at once), so a
     job without the volume's grant fails now, not once copies wait -- and
     macOS asks for that grant at the first run. A refusal is Err 313, an
-    archive that hangs for ARCHIVE_FLUSH_STUCK_AFTER Err 356 (hub 2026-12-22:
-    one hung flush held the queue for an hour, and launchd starts no other
-    while it runs), the copies kept queued."""
+    archive that hangs (ended_when_stuck: ARCHIVE_FLUSH_STUCK_AFTER) Err 356
+    (hub 2026-12-22: one hung flush held the queue for an hour, and launchd
+    starts no other while it runs), the copies kept queued."""
     if args != ["flush"]:
         raise Err("311", f"archive takes one word, 'flush' (got '{' '.join(args) or 'nothing'}')", 2)
     user, me = c.get("mailhost", "LOCAL_USER"), pwd.getpwuid(os.getuid()).pw_name
@@ -5020,13 +5026,12 @@ def cmd_archive(c: Config, out: Out, args: list[str]) -> int:
     def left() -> int:
         return len(list(aq.glob("*.mail")))
 
-    def stuck() -> Err:
-        return Err("356", f"archive flush: {arch} hangs, no answer for [mailhost] ARCHIVE_FLUSH_STUCK_AFTER "
-                          f"{c.get('mailhost', 'ARCHIVE_FLUSH_STUCK_AFTER')} -- this run ended itself, {left()} still "
+    def stuck(how: str) -> Err:
+        return Err("356", f"archive flush: {arch} hangs, {how} -- this run ended itself, {left()} still "
                           f"queued in {aq} for the next one")
 
     # the time starts once the queue is held: another writer may hold it for long, and rightly
-    with archive_held(c), ended_when_stuck(c.seconds("mailhost", "ARCHIVE_FLUSH_STUCK_AFTER"), stuck) as written:
+    with archive_held(c), ended_when_stuck(c, "ARCHIVE_FLUSH_STUCK_AFTER", stuck) as written:
         if not arch.is_dir():
             out.det(f"archive flush: {arch} not there -- the queue waits [{aq}]")
             return 0
@@ -9491,8 +9496,7 @@ class StampCheckpoint:
 
 
 def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive", "maildir"],
-                   limit: int, settled: float, stuck_after: int = 0,
-                   stuck: Callable[[], Err] | None = None,
+                   limit: int, settled: float, stuck: Callable[[str], Err] | None = None,
                    on_at: Callable[[str], None] = lambda _s: None) -> int:
     """Backfill one store until the deadline, resuming after each completed batch."""
     queue = Path(conf.get("warn", "QUEUE_DIR"))
@@ -9514,7 +9518,7 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
     try:
         signal.setitimer(signal.ITIMER_REAL, limit)
         progress.start()
-        guard = (ended_when_stuck(stuck_after, stuck) if stuck_after > 0 and stuck is not None
+        guard = (ended_when_stuck(conf, "STAMP_STUCK_AFTER", stuck) if stuck is not None
                  else contextlib.nullcontext(lambda: None))
         with flocked(state.with_suffix(".lock"), out, "mailbox stamp", said=True), guard as moved:
             on_at(f"{scope} ({dove.root})")
@@ -9652,24 +9656,22 @@ def cmd_mailbox_stamp(c: Callable[[], Config], out: Out, args: list[str]) -> int
     line = ["mailbox", "stamp", *args]
     places = [(f"{where}:" if where else "", dove_of(conf, where, line)) for where in locations]
     at = [""]
-    stuck_after = conf.seconds("mailhost", "STAMP_STUCK_AFTER")
 
     def on_at(where: str) -> None:
         at[0] = where
 
-    def stuck() -> Err:
+    def stuck(how: str) -> Err:
         where = f" at {at[0]}" if at[0] else ""
-        return Err("362", f"mailbox stamp: hangs{where}, no answer for [mailhost] STAMP_STUCK_AFTER "
-                          f"{conf.get('mailhost', 'STAMP_STUCK_AFTER')} -- this run ended itself; "
+        return Err("362", f"mailbox stamp: hangs{where}, {how} -- this run ended itself; "
                           f"the next run picks up where it stopped")
 
     if limit:
         assert scope is not None
-        return stamp_backfill(conf, out, places[0][1], scope, limit, settled, stuck_after, stuck, on_at)
+        return stamp_backfill(conf, out, places[0][1], scope, limit, settled, stuck, on_at)
     read, found, done, left, young = 0, 0, 0, 0, 0
     lock = Path(conf.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK
     pace = Pacer(STAMP_SAY_EVERY)
-    with ended_when_stuck(stuck_after, stuck) as moved:
+    with ended_when_stuck(conf, "STAMP_STUCK_AFTER", stuck) as moved:
         if scope is not None:
             on_at(f"{scope} ({places[0][1].root})")
             if not places[0][1].root.is_dir():
@@ -25336,6 +25338,7 @@ def t_archive_lock_held(w: World, check: Checks) -> None:
 
 
 ARCHIVE_STUCK_TEST: Final = """
+import errno
 import os
 import sys
 import time
@@ -25356,6 +25359,8 @@ def put(*a, **k):
         time.sleep(1.2)
     if how == "second" and len(calls) == 2:
         hang()
+    if how == "interrupted" and len(calls) == 2:
+        raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR), str(a[0]))
     done = real(*a, **k)
     if how == "renamed":
         hang()
@@ -25415,6 +25420,18 @@ def t_archive_stuck(w: World, check: Checks) -> None:
               f"[{r.returncode} {r.stderr!r} {subjects()}]",
               r.returncode == 0 and not queued() and subjects() == sorted(want)
               and not w.files("arch/.INCOMING/tmp"))
+    for i in range(2):
+        w.run("deliver", "--account", "mbox", stdin=f"Message-ID: <cut{i}@x>\nSubject: cut {i}\n\nb\n".encode())
+        want.append(f"cut {i}")
+    rc, said = flush("interrupted")
+    check(f"archive flush, the second of 2 copies interrupted by the volume: exit 1, ERROR 356 naming the call's own "
+          f"error, not a limit that never ran out, no trace [{rc} {said!r} {queued()} queued]",
+          rc == 1 and f"ERROR 356 [1]: my-mail: archive flush: {w.t}/arch hangs" in said
+          and "Interrupted system call" in said and "STUCK_AFTER" not in said and "1 still queued" in said
+          and "ERROR 038" not in said and "Traceback" not in said and queued() == 1)
+    r = w.run("archive", "flush")
+    check(f"...the next run: both copies in the archive once [{r.returncode} {r.stderr!r} {subjects()}]",
+          r.returncode == 0 and not queued() and subjects() == sorted(want))
     for i in range(3):
         w.run("deliver", "--account", "mbox", stdin=f"Message-ID: <slow{i}@x>\nSubject: slow {i}\n\nb\n".encode())
         want.append(f"slow {i}")
@@ -29003,6 +29020,7 @@ def t_mailbox_stamp_last(w: World, check: Checks) -> None:
 
 
 STAMP_STUCK_TEST: Final = """
+import errno
 import os
 import sys
 import time
@@ -29010,7 +29028,7 @@ import time
 import my_mail as mm
 
 how, fifo, arch = sys.argv[1], sys.argv[2], sys.argv[3]
-real_folders, real_copy = mm.folders_of, mm.stamped_copy
+real_folders, real_copy, real_scandir = mm.folders_of, mm.stamped_copy, os.scandir
 copies = []
 
 
@@ -29022,6 +29040,12 @@ def folders(md):
     if how == "archive-scan" and str(md) == arch:
         hang()
     return real_folders(md)
+
+
+def scandir(path="."):
+    if how == "interrupted" and str(path) == arch:
+        raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR), str(path))
+    return real_scandir(path)
 
 
 def copy(old, mid, claimed, earlier):
@@ -29038,6 +29062,7 @@ def copy(old, mid, claimed, earlier):
 
 mm.folders_of = folders
 mm.stamped_copy = copy
+os.scandir = scandir
 sys.argv = ["my-mail", "mailbox", "stamp", "--since", "last", "go"]
 mm.entry(sys.argv[0])
 """
@@ -29092,6 +29117,13 @@ def t_stamp_stuck(w: World, check: Checks) -> None:
           f"[{rc} {said!r}]",
           rc == 1 and "ERROR 362 [1]: my-mail: mailbox stamp: hangs at archive (" in said
           and "STAMP_STUCK_AFTER 2s" in said and not mark.exists())
+    rc, said = run_stuck("interrupted")
+    check(f"stamp, the archive's scan interrupted by its hanging volume (hub 2026-12-26: InterruptedError from "
+          f"os.scandir, shown as ERROR 038 with a trace): exit 1, ERROR 362 naming archive and the call's own error, "
+          f"not a limit that never ran out, mark not set [{rc} {said!r}]",
+          rc == 1 and "ERROR 362 [1]: my-mail: mailbox stamp: hangs at archive (" in said
+          and "Interrupted system call" in said and "STUCK_AFTER" not in said
+          and "ERROR 038" not in said and "Traceback" not in said and not mark.exists())
     r = w.run("mailbox", "stamp", "--since", "last", "go")
     m_ids = [x.get("hdr.my-mail-id", "").strip() for x in dv(md, "fetch", "hdr.my-mail-id", "mailbox", "INBOX", "all")]
     a_ids = [x.get("hdr.my-mail-id", "").strip() for x in dv(arch, "fetch", "hdr.my-mail-id", "mailbox", "INCOMING", "all")]
@@ -29991,7 +30023,8 @@ MAILBOX_HELP: Final = """\
                       --since: stop after 1s to 30m, report progress and
                       continue from the last completed batch on the next run;
                       a run with no progress for STAMP_STUCK_AFTER (a hung
-                      volume) ends itself, exit 1, safe for the next run
+                      volume), or whose call into it is broken off, ends
+                      itself, exit 1, safe for the next run
   mailbox locate [<PATH>...]
                       MAILBOX HOST, as LOCAL_USER, only reads: the old mail
                       stores below each PATH (in the order given; none:
@@ -30143,8 +30176,9 @@ Everyday:
                       queued, ARCHIVE still takes a write (a temp file, gone
                       at once); exit 0 written or nothing to do (no archive:
                       the queue waits), 1 refused (a privacy grant the
-                      volume needs) or ARCHIVE hangs, no answer for
-                      ARCHIVE_FLUSH_STUCK_AFTER, 2 misuse
+                      volume needs) or ARCHIVE hangs (no answer for
+                      ARCHIVE_FLUSH_STUCK_AFTER, or a call into it broken
+                      off), 2 misuse
 {SIEVE_HELP}
 Mailboxes (maildir or mbox, recognised by what they are; MH is read):
 {MAILBOX_HELP}
