@@ -723,9 +723,14 @@ nothing leaves the host.
   `.OUTGOING` and to the one live folder dovecot marks `\Sent` -- none, or
   more than one, is refused. The same ID in two sources is copied once, from
   the first source given. Each copy is stamped (`My-Mail-ID`, `My-Mail-Sum`),
-  its flags and received date kept, as `merge` dates them. A source in the
-  archive or the live maildir is refused: a source is an old store, never a
-  destination. The plain run counts, `go` streams copies in batches of 500
+  its flags and received date kept, as `merge` dates them; a copy in the live
+  maildir is marked read besides, whatever the source says, so that old mail
+  never shows among the new -- the archive's copy stays unread where the source
+  is. Spam an earlier server marked goes to the folder your Sieve script gives
+  it: test that server's own header there (`X-Spam-My-Flag`, say, beside
+  `X-Spam-Flag`), before the restore. A source in the archive or the live
+  maildir is refused: a source is an old store, never a destination. The plain
+  run counts, `go` streams copies in batches of 500
   (never holding mail headers in memory; one compact integer ID table uses
   ~80-120 MB for a million unique IDs across archive, live and sources,
   keeping a large restore well under 500 MB resident); a run stopped halfway --

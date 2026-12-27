@@ -7038,8 +7038,9 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     [sieve] DEFAULT_SERVER's FILE script stores it in (discarded: the
     archive only); a Sent folder's into .OUTGOING and the live \\Sent
     folder. The same ID once, the first source winning. Each copy stamped,
-    flags kept, dated when its provider received it (else by the source);
-    the plain run counts, GO streams copies in LOCATE_BATCH batches without
+    dated when its provider received it (else by the source); the source's
+    flags kept, and a live copy marked read whatever the source says: old
+    mail never shows among the new; the plain run counts, GO streams copies in LOCATE_BATCH batches without
     retaining headers in memory (one compact int->bitmask ID table keeps
     memory bounded well under 500 MB even over a million mails). COPIED runs
     after each archive copy, before its live ones (the tests' interrupt)."""
@@ -7189,8 +7190,8 @@ def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore
                   copied: Callable[[], None]) -> None:
     """One batch of copies (at most LOCATE_BATCH) under the archive's lock
     (deliver writes there too) and the mailbox change lock: each into the
-    archive first, noted in deliver's index, then into its live folders --
-    a folder made is subscribed."""
+    archive first, noted in deliver's index, then, marked read, into its live
+    folders -- a folder made is subscribed."""
     with archive_held(c), flocked(Path(c.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK, out, "merge --restore"), \
             log.open("a") as lf:
         for p in batch:
@@ -7216,7 +7217,7 @@ def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore
                         subscribe(out, md, full_name(x.folder))
                     ready.add(x.folder)
                 maildir_add(folder_dir(md, x.folder), data,
-                            MailState("".join(sorted(set(st.flags + x.flags))), date, st.new), p.mid)
+                            MailState("".join(sorted({"S", *st.flags, *x.flags})), date, False), p.mid)
                 l_done[x.folder] += 1
             out.det(f"copied {p.mid} -> {', '.join(([p.archive] if p.archive else []) + [x.folder for x in p.live])}")
 
@@ -29592,8 +29593,8 @@ def restore_world(w: World) -> tuple[Path, Path]:
     """The live maildir and the archive restore fills, with the mailbox
     host's configuration: hub's dovecot ([dovecot], Sent and 'Sent Messages'
     marked \\Sent), a FILE sieve whose sieve-test stub files 's com' mail
-    into Mine.commercial and discards an OUTBOUND_BCC copy, getmail's POP3
-    host."""
+    into Mine.commercial, a mail an old filter marked X-Spam-My-Flag into
+    Junk and discards an OUTBOUND_BCC copy, getmail's POP3 host."""
     t = w.t
     md, arch = t / "md", t / "arch"
     for n in ARCHIVE_FOLDERS:
@@ -29604,6 +29605,9 @@ def restore_world(w: World) -> tuple[Path, Path]:
     w.script("sieve-test", 'if grep -q "^Subject: s com" "$4"; then\n'
                            "  printf 'Performed actions:\\n\\n * store message in folder: Mine.commercial\\n\\n"
                            "Implicit keep:\\n\\n  (none)\\n\\n'\n"
+                           'elif grep -qi "^X-Spam-My-Flag: YES" "$4"; then\n'
+                           "  printf 'Performed actions:\\n\\n * store message in folder: Junk\\n"
+                           "        + add IMAP flags: \\\\seen\\n\\nImplicit keep:\\n\\n  (none)\\n\\n'\n"
                            'elif grep -q "^Delivered-To: outb@mbox.test" "$4"; then\n'
                            "  printf 'Performed actions:\\n\\n * discard\\n\\nImplicit keep:\\n\\n  (none)\\n\\n'\n"
                            "else\n"
@@ -29713,6 +29717,35 @@ def t_mailbox_restore(w: World, check: Checks) -> None:
     r = w.run("mailbox", "merge", "--restore", str(old))
     check(f"merge --restore without OUTBOUND_BCC: refused, as merge into the archive is [{r.stderr.decode().strip()}]",
           r.returncode == 2 and b"ERROR 057" in r.stderr)
+
+
+def t_mailbox_restore_read(w: World, check: Checks) -> None:
+    """hub 2026-12-27: 540 000 mails of 2004-2008 restored unread buried the new mail, 460 000 of them spam the
+    old server's filter had marked X-Spam-My-Flag. A restored mail is read in every live folder, whether the
+    source held it in new/, in cur/ without a flag, or in Sent; the archive copy keeps the source's flags."""
+    t = w.t
+    md, arch = restore_world(w)
+    folder_made(md, "Sent")
+    old, sent = t / "old" / "in", t / "old" / "Sent"
+    in_2007 = calendar.timegm((2007, 2, 8, 14, 42, 28))
+    md_put(old, "spam", mb_mail("spam", extra="X-Spam-MY-Flag: YES\n"), None, in_2007)
+    md_put(old, "new", mb_mail("new"), None, in_2007)
+    md_put(old, "cur", mb_mail("cur"), "", in_2007)
+    md_put(old, "com", mb_mail("com"), "F", in_2007)
+    md_put(sent, "out", mb_mail("out"), None, in_2007)
+    r = w.run("mailbox", "merge", "--restore", str(old), str(sent), "go")
+    names = {mail_id(p.read_bytes()): (p.parent.parent.name, p.parent.name, p.name.split(":2,")[1])
+             for d in (md, md / ".Junk", md / ".Mine.commercial", md / ".Sent") for p in md_mails(d)
+             if mail_id(p.read_bytes()) != mail_id(mb_mail("i0"))}
+    want_live = {mail_id(mb_mail(k)): v for k, v in (
+        ("spam", (".Junk", "cur", "S")), ("new", ("md", "cur", "S")), ("cur", ("md", "cur", "S")),
+        ("com", (".Mine.commercial", "cur", "FS")), ("out", (".Sent", "cur", "S")))}
+    check(f"merge --restore go: unread mail of 2007 is read in its live folder, its other flags kept; the spam an old "
+          f"filter marked is in Junk, not INBOX [rc {r.returncode}, {sorted(names.values())}]",
+          r.returncode == 0 and names == want_live)
+    kept = {mail_id(p.read_bytes()): p.name.split(":2,")[1] for p in md_mails(arch / ".INCOMING")}
+    check(f"merge --restore go: the archive copy keeps the source's flags, unread stays unread [{sorted(kept.values())}]",
+          kept == {mail_id(mb_mail(k)): f for k, f in (("spam", ""), ("new", ""), ("cur", ""), ("com", "F"))})
 
 
 def t_mailbox_restore_interrupt(w: World, check: Checks) -> None:
@@ -29909,7 +29942,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
                 "stamp_backfill", "mailbox_stamp_last", "mailbox_guid_kept", "stamp_stuck", "mailbox_locate",
                 "mailbox_locate_resume",
-         "mailbox_restore", "mailbox_restore_interrupt", "mailbox_restore_memory", "apple_mail",
+         "mailbox_restore", "mailbox_restore_read", "mailbox_restore_interrupt", "mailbox_restore_memory", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 
 
@@ -30047,8 +30080,9 @@ MAILBOX_HELP: Final = """\
                       .OUTGOING, any case) into .OUTGOING and the one folder
                       of MAILDIR dovecot marks \\Sent; the same ID once,
                       the first source winning; each copy stamped, flags and
-                      received date kept; the plain run counts, 'go' copies,
-                      a run again finishes the work
+                      received date kept, every copy in MAILDIR marked read
+                      (the archive's stays as the source has it); the plain
+                      run counts, 'go' copies, a run again finishes the work
   mailbox convert [-R] <SOURCE> <TARGET>
                       mbox -> maildir, maildir -> mbox, or an MH folder (read
                       here, no nmh) -> either, 1:1, flags and dates kept;
