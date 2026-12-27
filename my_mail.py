@@ -6361,7 +6361,7 @@ RESTORE_SYNOPSIS: Final = f"{SCRIPT_NAME} mailbox merge --restore <SOURCE>... [g
 SENT_LEAVES: Final = frozenset({"sent", "sent items", "sent messages", "gesendet", "envoyés", "outgoing"})
 LOCATE_IMAGES: Final = (".dmg", ".sparseimage", ".sparsebundle", ".iso", ".img")
 LOCATE_PACKED: Final = (".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z", ".rar")
-LOCATE_BATCH: Final = 500  # mails per commit of locate's state, and per locked write of a restore
+LOCATE_BATCH: Final = 500  # mails per commit of locate's state, and per write of a restore
 OLDER_ID: Final = re.compile(r"[a-z0-9-]*(?:mail|msg|message)-?id", re.I)
 OWN_ID_HEADERS: Final = frozenset({"message-id", "my-mail-id", "resent-message-id"})
 
@@ -6908,7 +6908,7 @@ def locate(c: Config, out: Out, paths: list[Path], read: Callable[[], None] = la
     d = Path(c.get("warn", "QUEUE_DIR")) / "locate"
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     sc = locate_scope(c, paths)
-    with flocked(d / "locate.lock", out, "locate", said=True):
+    with flocked(d / "locate.lock", out, "locate"):
         found, others = locate_walk(sc)
         db = locate_db(d)
         try:
@@ -7189,11 +7189,11 @@ def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore
                   state: dict[int, int], ready: set[str], a_done: Counter[str], l_done: Counter[str],
                   copied: Callable[[], None]) -> None:
     """One batch of copies (at most LOCATE_BATCH) under the archive's lock
-    (deliver writes there too) and the mailbox change lock: each into the
-    archive first, noted in deliver's index, then, marked read, into its live
-    folders -- a folder made is subscribed."""
-    with archive_held(c), flocked(Path(c.get("warn", "QUEUE_DIR")) / MAILBOX_CHANGE_LOCK, out, "merge --restore"), \
-            log.open("a") as lf:
+    (deliver writes there too): each into the archive first, noted in
+    deliver's index, then, marked read, into its live folders -- a folder made
+    is subscribed. Not under MAILBOX_CHANGE_LOCK: a copy only adds a file, as
+    deliver's does, and a batch can take minutes."""
+    with archive_held(c), log.open("a") as lf:
         for p in batch:
             try:
                 raw, st = p.folder.raw(p.key), p.folder.state(p.key)
@@ -9533,7 +9533,7 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
         progress.start()
         guard = (ended_when_stuck(conf, "STAMP_STUCK_AFTER", stuck) if stuck is not None
                  else contextlib.nullcontext(lambda: None))
-        with flocked(state.with_suffix(".lock"), out, "mailbox stamp", said=True), guard as moved:
+        with flocked(state.with_suffix(".lock"), out, "mailbox stamp"), guard as moved:
             on_at(f"{scope} ({dove.root})")
             if not dove.root.is_dir():
                 raise Err("331", f"mailbox stamp --in {scope}: {dove.root} is not a directory", 2)
@@ -9578,7 +9578,7 @@ def stamp_backfill(conf: Config, out: Out, dove: Dove, scope: Literal["archive",
                     stamped = changed = 0
                     if mails:
                         phase = f"{where}: stamping {num(len(mails))} mail(s)"
-                        with flocked(queue / MAILBOX_CHANGE_LOCK, out, "mailbox stamp", said=True):
+                        with flocked(queue / MAILBOX_CHANGE_LOCK, out, "mailbox stamp"):
                             stamped, changed = stamp_round(out, dove, name, mails, claimed, earlier,
                                                            lambda f, mid: stamp_log(conf, f"{where}  {mid}  {f.name}"),
                                                            moved)
@@ -9736,20 +9736,20 @@ def cmd_mailbox_stamp(c: Callable[[], Config], out: Out, args: list[str]) -> int
 
 
 MAILBOX_CHANGE_LOCK: Final = "mailbox-change.lock"
-"""In QUEUE_DIR: one 'mailbox seen|rm' at a time -- each further call waits (2026-12-07, hub: 15 at once,
-stuck in doveadm, held the disk for hours)."""
+"""In QUEUE_DIR: one 'mailbox seen|rm', or one round of 'mailbox stamp', at a time -- each further one waits
+(2026-12-07, hub: 15 at once, stuck in doveadm, held the disk for hours)."""
 
 
 @contextlib.contextmanager
-def flocked(path: Path, out: Out, what: str, said: bool = False) -> Generator[None, None, None]:
+def flocked(path: Path, out: Out, what: str) -> Generator[None, None, None]:
     """Hold an flock on PATH (made with its folder when missing) for the block; while another process holds
-    it, wait -- said under -V, or always when SAID."""
+    it, wait -- said first, so a caller that is stopped meanwhile shows why."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            (out.say if said else out.det)(f"{what}: waiting -- another one holds {path}")
+            out.say(f"{what}: waiting -- another one holds {path}")
             fcntl.flock(fh, fcntl.LOCK_EX)
         yield  # closing FH releases the lock
 
@@ -10226,7 +10226,7 @@ def index_scope(c: Config, out: Out, q: Query, where: str, line: list[str]) -> S
 
     for attempt in range(MAX_ATTEMPTS):
         try:
-            with flocked(path.with_suffix(".lock"), out, f"find ({label})", said=True):
+            with flocked(path.with_suffix(".lock"), out, f"find ({label})"):
                 refs = index_refs(store, where)
                 keep = index_scope_names(refs, q.folders, q.recurse)
                 by = {ref.shown: ref.folder for ref in refs}
@@ -10501,7 +10501,7 @@ def index_candidates(c: Config, out: Out, h: HandleArgs, where: str, line: list[
 
     for _ in range(MAX_ATTEMPTS):
         try:
-            with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})", said=True):
+            with flocked(path.with_suffix(".lock"), out, f"{line[0]} ({label})"):
                 refs = index_refs(store, where)
                 keep = index_scope_names(refs, h.folders, h.recurse)
                 by = {ref.shown: ref.folder for ref in refs}
@@ -26156,13 +26156,13 @@ def t_mailbox_change_bounded(w: World, check: Checks) -> None:
     lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        p = subprocess.Popen([sys.executable, "-I", "-S", self_bin(), "-V", "mailbox", "rm", "ai", mc],
+        p = subprocess.Popen([sys.executable, "-I", "-S", self_bin(), "mailbox", "rm", "ai", mc],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)))
         time.sleep(2)
         waited = p.poll() is None and not dove_calls(w)
     o, e = p.communicate(timeout=180)
-    check(f"a second call while one runs waits for it, then does its work [{waited} {p.returncode} {o!r} {e!r}]",
+    check(f"a second call while one runs says that it waits, without -V, then does its work [{waited} {p.returncode} {o!r} {e!r}]",
           waited and p.returncode == 0 and f"removed from ai -> Trash: {mc}" in o.decode()
           and f"mailbox rm: waiting -- another one holds {lock}" in o.decode())
 
@@ -29779,6 +29779,39 @@ def t_mailbox_restore_interrupt(w: World, check: Checks) -> None:
           and sorted(logged) == sorted(a))
 
 
+def t_mailbox_restore_change(w: World, check: Checks) -> None:
+    """2026-12-27 00:29:57-00:35:41, hub: one batch of merge --restore (540 copies) kept mailbox-change.lock, and
+    all 17 'mailbox seen|rm' calls started meanwhile, each stopped by its caller after 20 s, did nothing and said
+    nothing."""
+    t = w.t
+    a, b = mb_mail("during-a"), mb_mail("during-b")
+    dove_world(w, [("ai", BS_TEXT, a), ("ai", BS_TEXT, b)])
+    md, _ = restore_world(w)
+    folder_made(md, "Sent")
+    src = t / "old" / "Sent"
+    mbox_write(src, [mb_mail(f"s{i}") for i in range(4)])
+    calls: list[str] = []
+
+    def change() -> None:
+        """Between the first mail's archive copy and its live one: seen and rm, as a caller with a limit."""
+        if calls:
+            return
+        for verb, mail in (("seen", a), ("rm", b)):
+            try:
+                r = subprocess.run([sys.executable, "-I", "-S", self_bin(), "mailbox", verb, "ai", mail_id(mail)],
+                                   capture_output=True, env=dict(os.environ, MY_MAIL_CONFIG=str(w.conf)), check=False,
+                                   timeout=20)
+                calls.append(f"rc {r.returncode}: {r.stdout.decode()}{r.stderr.decode()}")
+            except subprocess.TimeoutExpired as e:
+                calls.append(f"stopped after 20 s: {(e.stdout or b'').decode()}")
+    rc = restore_old_mail(w_conf(w), Out(quiet=True), [str(src)], True, copied=change)
+    sent = len(md_mails(md / ".Sent"))
+    check(f"mailbox seen and rm called while a batch of merge --restore is written: done at once, no wait; the "
+          f"restore copies all 4 [{calls}; rc {rc}, Sent {sent}]",
+          calls == [f"rc 0: seen in ai: {mail_id(a)}\n", f"rc 0: removed from ai -> Trash: {mail_id(b)}\n"]
+          and rc == 0 and sent == 4)
+
+
 RESTORE_MEM_TEST: Final = """
 import sys
 import tracemalloc
@@ -29942,7 +29975,8 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
                 "stamp_backfill", "mailbox_stamp_last", "mailbox_guid_kept", "stamp_stuck", "mailbox_locate",
                 "mailbox_locate_resume",
-         "mailbox_restore", "mailbox_restore_read", "mailbox_restore_interrupt", "mailbox_restore_memory", "apple_mail",
+         "mailbox_restore", "mailbox_restore_read", "mailbox_restore_interrupt", "mailbox_restore_change",
+                "mailbox_restore_memory", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 
 

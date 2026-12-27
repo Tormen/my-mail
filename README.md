@@ -867,7 +867,8 @@ nothing leaves the host.
   is done; exit 0, or 2 on trouble. Removal keeps the mail in Trash and
   takes no `go`. One call asks dovecot once, for the headers it keeps cached
   (My-Mail-ID, Message-ID; Message-IDs alone: by search), never every mail's
-  whole header; calls run one at a time, a further one waits (`-V` says so).
+  whole header; calls run one at a time, a further one says that it waits. A
+  running `merge --restore` holds none up.
 - **`mailbox redate [--since <D>] [go]`** -- on the mailbox host, as
   `LOCAL_USER`: the mails stored later than their provider received them
   (fetched late, before `deliver` kept that time) are listed per folder;
