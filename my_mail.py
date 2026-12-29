@@ -81,10 +81,10 @@ if TYPE_CHECKING:  # imported where it is used: deliver and the jobs start witho
     import ssl
 
 SCRIPT_NAME: Final = "my-mail"
-SCRIPT_VERSION: Final = "v0.62"
+SCRIPT_VERSION: Final = "v0.63"
 # Optional provenance, stamped before a deploy; the build id (a hash of the
 # launcher and the modules) is what identifies the build.
-SCRIPT_COMMIT: Final = "bf8a1c5"
+SCRIPT_COMMIT: Final = "b88b865"
 # The tool's files beside the launcher: deployed into <tree>/lib/my-mail/.
 MODULES: Final = ("my_mail.py", "triage_rules.py")
 # The file that was started (set by entry()): jobs, installs and the tests run it.
