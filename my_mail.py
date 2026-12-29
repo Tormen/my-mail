@@ -8239,7 +8239,9 @@ def human(n: int) -> str:
     return f"{n / (1 << 30):.1f}G"
 
 
-_EWORD: Final = re.compile(r"=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=")
+_EWORD: Final = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
+_QBYTE: Final = re.compile(r"=([0-9a-fA-F]{2})")
+_ASCII_RUN: Final = re.compile(r"[\x00-\x7f]+")
 
 
 def text8(v: str) -> str:
@@ -8258,17 +8260,50 @@ def text8(v: str) -> str:
     return "\n".join(lines)
 
 
+def _decode_eword(m: re.Match[str]) -> str:
+    """One RFC 2047 word decoded without recursing: pure ASCII through the
+    stdlib; a Q-word holding raw 8-bit characters (already decoded by text8)
+    decodes its ASCII/Q-escaped runs in its charset and keeps the raw
+    characters as read. Undecodable: left as it is."""
+    w = m.group(0)
+    if w.isascii():
+        try:
+            return str(email.header.make_header(email.header.decode_header(w)))
+        except (LookupError, ValueError, email.errors.HeaderParseError):
+            return w
+    charset, enc, body = m.group(1).split("*", 1)[0], m.group(2).upper(), m.group(3)
+    if enc != "Q":
+        return w
+
+    def q_run(rm: re.Match[str]) -> str:
+        s = rm.group(0).replace("_", " ")
+        out = bytearray()
+        pos = 0
+        for hm in _QBYTE.finditer(s):
+            out.extend(s[pos:hm.start()].encode("ascii"))
+            out.append(int(hm.group(1), 16))
+            pos = hm.end()
+        out.extend(s[pos:].encode("ascii"))
+        return bytes(out).decode(charset, errors="replace")
+
+    try:
+        return _ASCII_RUN.sub(q_run, body)
+    except (LookupError, ValueError):
+        return w
+
+
 def decoded(v: str) -> str:
     """A header value as read: raw 8-bit text decoded (text8), RFC 2047
-    words decoded, folds and runs of space made one."""
+    words decoded (including Q-words holding raw 8-bit bytes), folds and
+    runs of space made one."""
     t = text8(v)
     if t.isascii():
         try:
             t = str(email.header.make_header(email.header.decode_header(t)))
         except (LookupError, ValueError, email.errors.HeaderParseError):  # undecodable: as it is
             pass
-    else:  # raw text beside RFC 2047 words: the words alone decoded
-        t = _EWORD.sub(lambda m: decoded(m.group(0)), t)
+    else:  # raw text beside or inside RFC 2047 words: each word decoded once, never recursing
+        t = _EWORD.sub(_decode_eword, t)
     return " ".join(t.split())
 
 
@@ -8324,7 +8359,10 @@ def html_text(s: str) -> str:
 def payload_of(part: Message) -> bytes:
     """A part's content, transfer encoding undone; a message/* part (an
     attached mail, a bounce's delivery-status blocks) as its bytes."""
-    data: object = part.get_payload(decode=True)
+    try:
+        data: object = part.get_payload(decode=True)
+    except (LookupError, ValueError, TypeError):
+        return b""
     if isinstance(data, bytes):
         return data
     inner: object = part.get_payload()
@@ -8341,7 +8379,7 @@ def part_text(part: Message) -> str:
     raw = payload_of(part)
     try:
         s = raw.decode(part.get_content_charset() or "utf-8", errors="replace")
-    except LookupError:
+    except (LookupError, ValueError):
         s = raw.decode("utf-8", errors="replace")
     return html_text(s) if part.get_content_type() == "text/html" else s
 
@@ -8351,13 +8389,17 @@ def leaves(msg: Message) -> list[Message]:
     part (an attached mail; a bounce's delivery-status, which the stdlib
     splits into its header blocks) -- as IMAP's BODYSTRUCTURE counts them
     (bs_leaves), so an index means the same part in both."""
-    if msg.get_content_maintype() == "message" or not msg.is_multipart():
-        return [msg]
-    subs: object = msg.get_payload()
     found: list[Message] = []
-    for sub in cast("list[object]", subs) if isinstance(subs, list) else []:
-        if isinstance(sub, Message):
-            found += leaves(cast(Message, sub))
+    stack: list[Message] = [msg]
+    while stack:
+        cur = stack.pop()
+        if cur.get_content_maintype() == "message" or not cur.is_multipart():
+            found.append(cur)
+            continue
+        subs: object = cur.get_payload()
+        if isinstance(subs, list):
+            stack.extend(cast(Message, sub) for sub in reversed(cast("list[object]", subs))
+                         if isinstance(sub, Message))
     return found
 
 
@@ -8607,7 +8649,14 @@ class Cand:
 
     def parsed(self) -> Message:
         if self._parsed is None:
-            self._parsed = email.message_from_bytes(self.raw().replace(b"\r\n", b"\n"))
+            data = self.raw().replace(b"\r\n", b"\n")
+            try:
+                self._parsed = email.message_from_bytes(data)
+            except RecursionError:
+                _, _, body = split_mail(data)
+                self._parsed = email.message_from_bytes(
+                    b"Content-Type: text/plain; charset=utf-8\n\n"
+                    + text8(body.decode("ascii", "surrogateescape")).encode("utf-8"))
         return self._parsed
 
     def mid(self) -> str:
@@ -10050,8 +10099,30 @@ class Synced:
     stamps: tuple[tuple[str, str, int, int], ...] = ()
 
 
+def index_entry(raw: bytes, folder: str, key: str, arrival: Callable[[], float], r: Reading,
+                out: Out, extract: Callable[[Cand], str] = mail_words) -> tuple[tuple[str, str, str, float, int], str]:
+    """One mail's index row (folder, key, mid, when, vsize) and its word text.
+    If parsing a malformed mail fails (never OSError, sqlite3.Error, Err or
+    MemoryError), warn and fall back to raw text so one bad mail never stops
+    the index of all others and stays findable."""
+    try:
+        m = cand_from_bytes(raw, folder, arrival, r)
+        return (folder, key, m.mid(), m.when(), m.vsize()), extract(m)
+    except (OSError, sqlite3.Error, Err, MemoryError):
+        raise
+    except Exception as e:
+        out.warn(f"word index: {folder}/{key}: {type(e).__name__}: {e} -- indexed raw text")
+        head = header_of(raw)
+        data = raw.replace(b"\r\n", b"\n")
+        mid = head_id(head) or mail_id(raw)
+        vsize = len(data) + data.count(b"\n")
+        words = " ".join(dict.fromkeys(words_of(text8(data.decode("ascii", "surrogateescape")))))
+        return (folder, key, mid, arrival(), vsize), words
+
+
 def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading,
-               what: str = "archive's", force: frozenset[str] = frozenset()) -> Synced:
+               what: str = "archive's", force: frozenset[str] = frozenset(),
+               extract: Callable[[Cand], str] = mail_words) -> Synced:
     """Bring the index level with folders REFS. A folder not in FORCE whose
     cur/ and new/ still have the times stored is not even listed; in another
     the mails gone are dropped (a file renamed for new flags is gone and new)
@@ -10100,9 +10171,7 @@ def index_sync(db: sqlite3.Connection, out: Out, refs: list[Ref], r: Reading,
         for k in new:
             try:
                 raw = f.raw(k)
-                m = cand_from_bytes(raw, ref.shown, arrival_of(f, k), r)
-                row = (ref.shown, k, m.mid(), m.when(), m.vsize())
-                words = mail_words(m)
+                row, words = index_entry(raw, ref.shown, k, arrival_of(f, k), r, out, extract=extract)
             except FileNotFoundError:
                 vanished = True
                 continue  # gone meanwhile: folder changed
@@ -24322,6 +24391,88 @@ def t_find_8bit(w: World, check: Checks) -> None:
           r.returncode == 0 and [p.name for p in d.iterdir()] == ["Rechnung_für.pdf"])
     check("decoded: raw text beside an RFC 2047 word -- both read", decoded("=?utf-8?q?Gr=C3=BC=C3=9Fe?= für dich")
           == "Grüße für dich")
+    check("decoded: raw 8-bit char inside Q-encoded word returns text, never RecursionError",
+          decoded("=?iso-8859-1?Q?caf\u00e9?=") == "café"
+          and decoded("=?iso-8859-1?Q?caf\u00e9_f=FCr_dich?=") == "café für dich"
+          and decoded("=?utf-8?Q?caf\udcc3\udca9?=") == "café"
+          and decoded("=?iso-8859-1?Q?caf\udce9?=") == "café")
+    check("decoded: non-ASCII in B-word or unknown charset kept as-is, never RecursionError",
+          decoded("=?utf-8?B?caf\u00e9?=") == "=?utf-8?B?café?="
+          and decoded("=?no-such-charset?Q?caf\u00e9?=") == "=?no-such-charset?Q?café?=")
+    m8q = (b"From: a@x.test\nTo: me@site.test\nMessage-ID: <eightq@x.test>\n"
+           b"Subject: =?iso-8859-1?Q?caf\xe9_f=FCr_dich?=\n" + MB_DATE.encode() + b"\n\nhallo\n")
+    i8q = mail_id(m8q)
+    md_put(md, "2.m8q", m8q)
+    md_put(t / "md", "2.m8q", m8q)
+    for scope in (["--in", str(md)], []):
+        where = "--in" if scope else "your mailbox"
+        r1 = w.run("find", "café", *scope)
+        r2 = w.run("find", "für", *scope)
+        r0 = w.run("find", "zqxjkvnothing", *scope)
+        o1 = r1.stdout.decode()
+        check(f"find ({where}): raw 8-bit inside RFC 2047 Q-word indexed as read, no ERROR 038 "
+              f"[rc {r1.returncode}/{r2.returncode}/{r0.returncode}, {o1!r}, {r1.stderr!r}]",
+              r1.returncode == 0 and ids_in(o1) == [i8q] and " café für dich  " in o1
+              and r2.returncode == 0 and i8q in ids_in(r2.stdout.decode())
+              and r0.returncode == 1 and b"0 mails [" in r0.stdout and b"ERROR 038" not in r0.stderr)
+
+
+def t_index_bad_mail(w: World, check: Checks) -> None:
+    """One malformed mail never stops index_sync from indexing all others, and
+    deeply nested multipart MIME never hits RecursionError."""
+    find_world(w)
+    t = w.t
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    # Deeply nested multipart (over Python's default recursion limit)
+    depth = 1200
+    parts: list[bytes] = [b"From: a@x.test\nTo: me@site.test\nMessage-ID: <deep@x.test>\nSubject: deep\n",
+                          MB_DATE.encode(), b"\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n"]
+    for i in range(depth - 1):
+        parts.append(f"--b{i}\nContent-Type: multipart/mixed; boundary=b{i + 1}\n\n".encode())
+    parts.append(f"--b{depth - 1}\nContent-Type: text/plain; charset=idna\n\ndeepneedle\n--b{depth - 1}--\n".encode())
+    for i in range(depth - 2, -1, -1):
+        parts.append(f"--b{i}--\n".encode())
+    m_deep = b"".join(parts)
+    i_deep = mail_id(m_deep)
+    md_put(t / "md", "1.deep", m_deep)
+    r = w.run("find", "deepneedle")
+    check(f"find: deeply nested multipart ({depth}) + odd charset indexed without RecursionError "
+          f"[rc {r.returncode}, {r.stdout!r}, {r.stderr!r}]",
+          r.returncode == 0 and ids_in(r.stdout.decode()) == [i_deep] and b"ERROR 038" not in r.stderr)
+    # One mail whose extractor raises must warn on stderr and fall back to raw text without stopping others
+    bad_md = t / "badmd"
+    m_bad = raw_mail("broken one", "badfallbackword\n", extra="Message-ID: <badone@x.test>\n")
+    m_good = raw_mail("healthy one", "goodneedleword\n", extra="Message-ID: <goodone@x.test>\n")
+    md_put(bad_md, "1.bad", m_bad)
+    md_put(bad_md, "2.good", m_good)
+    probe = (
+        "import json, sys\n"
+        f"sys.path[:0] = [{str(Path(__file__).resolve().parent)!r}]\n"
+        "import my_mail as m\n"
+        "from pathlib import Path\n"
+        f"db = m.index_open(Path({str(t / 'bad.sqlite')!r}))\n"
+        f"refs = [m.Ref('', 'INBOX', m.MaildirFolder('INBOX', Path({str(bad_md)!r})))]\n"
+        "def flaky(cand):\n"
+        "    if 'broken one' in cand.value('Subject'):\n"
+        "        raise RuntimeError('corrupt parser state')\n"
+        "    return m.mail_words(cand)\n"
+        "out = m.CapOut()\n"
+        "s1 = m.index_sync(db, out, refs, m.Reading('', 1024), extract=flaky)\n"
+        "s2 = m.index_sync(db, out, refs, m.Reading('', 1024), extract=flaky)\n"
+        "hit_bad = m.index_ids(db, [m.Need(text='badfallbackword')])\n"
+        "hit_good = m.index_ids(db, [m.Need(text='goodneedleword')])\n"
+        "db.close()\n"
+        "print(json.dumps({'r1': s1.read, 'b1': s1.bad, 'r2': s2.read, "
+        "'bad': len(hit_bad or ()), 'good': len(hit_good or ())}))\n"
+    )
+    pr = subprocess.run([sys.executable, "-I", "-S", "-c", probe], capture_output=True, text=True, check=False,
+                        timeout=60)
+    data = json.loads(pr.stdout) if pr.returncode == 0 and pr.stdout.strip() else {}
+    check(f"index_sync: one bad mail warns, indexes raw text, never stops others, and second sync is stable "
+          f"[rc {pr.returncode}, {data}, err={pr.stderr.strip()!r}]",
+          pr.returncode == 0 and data == {"r1": 2, "b1": 0, "r2": 0, "bad": 1, "good": 1}
+          and "WARNING: word index: INBOX/cur/1.bad:2,: RuntimeError: corrupt parser state -- indexed raw text"
+          in pr.stderr)
 
 
 def t_find_interrupt(w: World, check: Checks) -> None:
@@ -30227,7 +30378,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "mailbox_merge_by_id", "mailbox_merge_sieve", "mailbox_merge_sources",
                 "mailbox_merge_race", "mailbox_duplicates_rm", "mailbox_duplicates_refused", "mailbox_duplicates_mbox_refused", "mailbox_duplicates_R", "mailbox_diff_more",
                 "mailbox_interrupt", "find_and", "find_header", "find_body", "find_date", "find_size", "find_folder",
-                "find_attachment", "find_in", "find_doveadm", "find_archive", "find_cli", "find_interrupt", "find_bounce", "find_8bit",
+                "find_attachment", "find_in", "find_doveadm", "find_archive", "find_cli", "find_interrupt", "find_bounce", "find_8bit", "index_bad_mail",
                 "show", "index_resolve", "save", "accounts_parse", "accounts_record", "password_cli", "password_copy",
                 "password_set", "password_leak", "password_staged", "password_detached", "password_refused",
                 "password_tty", "password_copies", "status_accounts", "password_unnamed", "accounts_empty_secrets",
