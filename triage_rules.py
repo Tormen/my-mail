@@ -31,6 +31,7 @@ class WarnMail:
     subject: str   # without the '[host] ' the relay puts in front
     proven: bool   # its origin is proven (the relay's DKIM, or only the mailbox host received it)
     at: int        # arrived, epoch
+    prio: bool = False  # sender asked for --prio (X-My-Warn-Prio: 1)
 
 
 @dataclass(frozen=True)
@@ -54,10 +55,23 @@ class Open:
 
 
 @dataclass(frozen=True)
+class PrioSender:
+    """One sender's --prio history within PRIO_WINDOW."""
+    passed: tuple[int, ...] = ()
+    held: int = 0
+    first_held: int = 0
+    last_held: int = 0
+    alerted: int = 0
+    alerted_held: int = 0
+    subjects: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Known:
-    """What triage already has: the warnings held, the problems open."""
+    """What triage already has: the warnings held, the problems open, and per-sender --prio history."""
     held: tuple[Held, ...] = ()
     open: tuple[Open, ...] = ()
+    prio: tuple[tuple[str, PrioSender], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +79,8 @@ class Settings:
     heartbeat_hosts: frozenset[str]
     flap_window: int     # seconds a problem waits for its recovery
     repeat_window: int = 86400   # seconds a problem passed stays open: the same again is no news
+    prio_max: int = 1            # max --prio mails per sender within prio_window
+    prio_window: int = 3600      # seconds a sender's --prio limit window lasts
 
 
 @dataclass(frozen=True)
@@ -121,6 +137,18 @@ def pair_of(subject: str) -> tuple[str, int, str] | None:
     return None
 
 
+def warn_sender(host: str, subject: str) -> str:
+    """The sender of a warning: the host and the subject's first word
+    ('hub my-ai', 'vps aide'; the word after the host's own name in
+    'hub: upload ...'); triage's own alerts ('-') are 'triage'."""
+    if host == "-":
+        return "triage"
+    words = [w for w in (x.strip("[]:") for x in subject.split()) if w]
+    if words[:1] == [host]:
+        words = words[1:]
+    return f"{host} {words[0] if words else '?'}"
+
+
 def problem_key(w: WarnMail) -> str:
     """The sender and what failed: a pair's groups, else the subject with
     its digits (times, counts, rc) and the flood guard's '(+N more)' taken out."""
@@ -152,6 +180,25 @@ def r003(w: WarnMail, k: Known, s: Settings) -> Verdict | None:
 def r006(w: WarnMail, k: Known, s: Settings) -> Verdict | None:
     """A test mail must be SEEN to arrive -- every one of them."""
     return Verdict("PASS", "R006", "a test mail") if TEST_MAIL.match(w.subject) else None
+
+
+def r009(w: WarnMail, k: Known, s: Settings) -> Verdict | None:
+    """A --prio warning: straight into PASS_FOLDER at once, unless its sender
+    already reached PRIO_MAX within PRIO_WINDOW or repeated an open problem."""
+    if not w.prio:
+        return None
+    sender = warn_sender(w.host, w.subject)
+    ps = next((p for name, p in k.prio if name == sender), PrioSender())
+    recent = [t for t in ps.passed if w.at - t < s.prio_window]
+    if len(recent) >= s.prio_max:
+        win = (f"{s.prio_window // 3600}h" if s.prio_window and s.prio_window % 3600 == 0
+               else f"{s.prio_window // 60}m" if s.prio_window and s.prio_window % 60 == 0
+               else f"{s.prio_window}s")
+        return Verdict("ACK", "R009", f"prio limit ({len(recent)}/{s.prio_max} per {win}) for {sender}")
+    key = problem_key(w)
+    if any(h.problem == key for h in k.held) or any(o.problem == key and w.at - o.since < s.repeat_window for o in k.open):
+        return Verdict("ACK", "R009", f"prio repeat for {sender}, still open")
+    return Verdict("PASS", "R009", f"prio from {sender}", problem=key)
 
 
 def r008(w: WarnMail, k: Known, s: Settings) -> Verdict | None:
@@ -197,7 +244,7 @@ def r999(w: WarnMail, k: Known, s: Settings) -> Verdict | None:
 
 
 RULES: Final[list[tuple[str, Rule]]] = [
-    ("R001", r001), ("R002", r002), ("R003", r003), ("R006", r006), ("R008", r008), ("R005", r005),
+    ("R001", r001), ("R002", r002), ("R003", r003), ("R006", r006), ("R009", r009), ("R008", r008), ("R005", r005),
     ("R007", r007), ("R004", r004), ("R999", r999),
 ]
 
@@ -223,8 +270,9 @@ S: Final = Settings(frozenset({"hub", "laptop"}), 900, 86400)
 NONE: Final = Known()
 
 
-def wn(subject: str, host: str = "laptop", proven: bool = True, at: int = 1_000_000, key: str = "k1") -> WarnMail:
-    return WarnMail(key, host, subject, proven, at)
+def wn(subject: str, host: str = "laptop", proven: bool = True, at: int = 1_000_000, key: str = "k1",
+       prio: bool = False) -> WarnMail:
+    return WarnMail(key, host, subject, proven, at, prio)
 
 
 def held_for(subject: str, host: str = "laptop", key: str = "k0") -> Held:
@@ -332,6 +380,30 @@ def t_r008(check: Check) -> None:
     check("R008: ...and an unproven one is PASS (R001 first)", (v.kind, v.code) == ("PASS", "R001"))
 
 
+def t_r009(check: Check) -> None:
+    v = decide(wn(UNREACH, prio=True), NONE, S)
+    check("R009: a proven --prio warning passes at once, even for a pair problem that R004 would hold",
+          (v.kind, v.code) == ("PASS", "R009"))
+    v = decide(wn("[dnf-automatic] vps-0000 update report", host="vps", prio=True), NONE, S)
+    check("R009: a proven --prio warning bypasses R008 (informational)", (v.kind, v.code) == ("PASS", "R009"))
+    v = decide(wn("my-ai: urgent", proven=False, prio=True), NONE, S)
+    check("R009: an unproven --prio warning still hits R001 first (never trusted)", (v.kind, v.code) == ("PASS", "R001"))
+    k = Known(prio=(("laptop tool-a", PrioSender(passed=(1_000_000,))),))
+    v = decide(wn("tool-a: brand new subject", at=1_000_002, prio=True), k, S)
+    check("R009: same sender over PRIO_MAX within PRIO_WINDOW -> ACK R009 even with a brand-new subject",
+          (v.kind, v.code) == ("ACK", "R009") and "laptop tool-a" in v.reason)
+    v = decide(wn("tool-b: healthy alert", at=1_000_002, prio=True), k, S)
+    check("R009: a second healthy sender on the same host still passes", (v.kind, v.code) == ("PASS", "R009"))
+    v = decide(wn("tool-a: brand new subject", at=1_000_000 + S.prio_window, prio=True), k, S)
+    check("R009: after PRIO_WINDOW expires, the sender passes again", (v.kind, v.code) == ("PASS", "R009"))
+    s2 = Settings(S.heartbeat_hosts, S.flap_window, S.repeat_window, prio_max=3, prio_window=3600)
+    o = Open(problem_key(wn("tool-a: same problem")), "c1", 1_000_000)
+    v = decide(wn("tool-a: same problem", at=1_000_002, prio=True),
+               Known(open=(o,), prio=(("laptop tool-a", PrioSender(passed=(1_000_000,))),)), s2)
+    check("R009: repeating an open problem still hits ACK R009 even when PRIO_MAX > 1",
+          (v.kind, v.code) == ("ACK", "R009") and "repeat" in v.reason)
+
+
 def t_r999(check: Check) -> None:
     v = decide(wn("RAID degraded disk5"), NONE, S)
     check("R999: anything else is PASS, opening its problem",
@@ -350,5 +422,5 @@ def t_r999(check: Check) -> None:
 
 TESTS: Final[dict[str, Callable[[Check], None]]] = {
     "R001": t_r001, "R002": t_r002, "R003": t_r003, "R004": t_r004, "R005": t_r005, "R006": t_r006,
-    "R007": t_r007, "R008": t_r008, "R999": t_r999,
+    "R007": t_r007, "R008": t_r008, "R009": t_r009, "R999": t_r999,
 }

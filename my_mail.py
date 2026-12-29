@@ -566,6 +566,11 @@ HEARTBEAT_DEADLINE = 10
 FLAP_WINDOW = 1h
 # a problem passed to you stays open this long: the same one again is no news
 REPEAT_WINDOW = 24h
+# a sender's --prio warnings go straight to PASS_FOLDER (marked important) up
+# to PRIO_MAX within PRIO_WINDOW; the rest stay read in WARN_FOLDER and one
+# alert names the broken sender and how many were held
+PRIO_MAX = 1
+PRIO_WINDOW = 1h
 # a warning via the relay is proven by this server's own Authentication-Results
 # saying dkim=pass for [relay] DKIM_DOMAIN
 AUTHSERV_ID = mx.example.org
@@ -1106,6 +1111,10 @@ class Queued:
         return str(self.msg.get("X-My-Warn-Exempt", "0")) == "1"
 
     @property
+    def prio(self) -> bool:
+        return str(self.msg.get("X-My-Warn-Prio", "0")) == "1"
+
+    @property
     def counted(self) -> bool:
         """Counted against the relay's ceiling: not a heartbeat, not exempt
         (watch's mails). The relay reads this as X-My-Warn-Exempt: 1."""
@@ -1209,13 +1218,15 @@ class Queue:
         if not os.access(self.q, os.W_OK):
             raise Err("007", f"queue '{self.q}' is not writable -- a warning that cannot be queued is lost")
 
-    def enqueue(self, subject: str, body: bytes, exempt: bool, to: str = "", frm: str = "", via: str = "") -> Path:
+    def enqueue(self, subject: str, body: bytes, exempt: bool, to: str = "", frm: str = "", via: str = "",
+                prio: bool = False) -> Path:
         """VIA 'relay': this mail never takes the local path, on every retry too."""
         self.ensure()
         self.seq += 1
         t = int(time.time())
         head = [f"X-My-Warn-Queued: {t} {hm()} {today()}", "X-My-Warn-Retries: 0",
-                f"X-My-Warn-Exempt: {1 if exempt else 0}"] + ([f"X-My-Warn-Via: {via}"] if via else [])
+                f"X-My-Warn-Exempt: {1 if exempt else 0}"] + ([f"X-My-Warn-Via: {via}"] if via else []) \
+            + (["X-My-Warn-Prio: 1"] if prio else [])
         if to:
             head.append(f"To: {to}")
         if frm:
@@ -1375,7 +1386,7 @@ class Queue:
             note = ""
             sf: Path | None = None
             iv = 0
-            if not m.exempt:
+            if not m.exempt and not m.prio:
                 pat, iv = self.flood_rule(subj)
                 sf = self.fkey(pat)
                 st = self.fread(sf)
@@ -1393,7 +1404,7 @@ class Queue:
             if m is hb_new and hb_old:
                 note = f"+{len(hb_old)} older heartbeats since {hb_since} [{len(hb_old)}], not sent"
             late = m.late(n)
-            head = [f"{h}: {m.msg.get(h)}" for h in ("To", "From", "X-My-Warn-Via") if m.msg.get(h)]
+            head = [f"{h}: {m.msg.get(h)}" for h in ("To", "From", "X-My-Warn-Via", "X-My-Warn-Prio") if m.msg.get(h)]
             if not m.counted:
                 head.append("X-My-Warn-Exempt: 1")
             head.append(f"Subject: {subj}")
@@ -1423,33 +1434,39 @@ class Queue:
         if not down and not ceiling:
             self._summaries(send)
 
-    def send_now(self, subject: str, body: bytes, send: Send, to: str = "", frm: str = "") -> str | None:
+    def send_now(self, subject: str, body: bytes, send: Send, to: str = "", frm: str = "",
+                 prio: bool = False) -> str | None:
         """Send one warning through SEND right now without touching the queue:
         None when sent, else why it was not sent. Still honours the flood
-        guard; when SEND fails, neither the queue nor the flood state changes."""
+        guard (except --prio, which triage guards per sender); when SEND
+        fails, neither the queue nor the flood state changes."""
         n = int(time.time())
-        pat, iv = self.flood_rule(subject)
-        sf = self.fkey(pat)
-        st = self.fread(sf)
+        sf: Path | None = None
+        iv = 0
         note = ""
-        if iv > 0 and st.last > 0 and n - st.last < iv:
-            self.f.mkdir(parents=True, exist_ok=True)
-            first = hm() if st.count == 0 else st.first
-            self.fwrite(sf, FloodState(st.last, st.count + 1, first, iv, subject))
-            with sf.with_name(sf.name + ".subjects").open("a") as fh:
-                fh.write(subject + "\n")
-            self.out.det(f"held back by the flood guard ('{pat}', {iv}s): {subject}")
-            return "held back by the flood guard (not queued)"
-        if st.count > 0:
-            note = f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}"
-        head = [f"{h}: {v}" for h, v in (("To", to), ("From", frm)) if v]
+        if not prio:
+            pat, iv = self.flood_rule(subject)
+            sf = self.fkey(pat)
+            st = self.fread(sf)
+            if iv > 0 and st.last > 0 and n - st.last < iv:
+                self.f.mkdir(parents=True, exist_ok=True)
+                first = hm() if st.count == 0 else st.first
+                self.fwrite(sf, FloodState(st.last, st.count + 1, first, iv, subject))
+                with sf.with_name(sf.name + ".subjects").open("a") as fh:
+                    fh.write(subject + "\n")
+                self.out.det(f"held back by the flood guard ('{pat}', {iv}s): {subject}")
+                return "held back by the flood guard (not queued)"
+            if st.count > 0:
+                note = f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}"
+        head = [f"{h}: {v}" for h, v in (("To", to), ("From", frm)) if v] + (["X-My-Warn-Prio: 1"] if prio else [])
         head.append(f"Subject: {subject}")
         pre = f"{note}\n\n" if note else ""
         data = ("\n".join(head) + "\n\n" + pre).encode() + body
         if send(data) == 0:
-            self.f.mkdir(parents=True, exist_ok=True)
-            self.fwrite(sf, FloodState(n, 0, "-", iv, subject))
-            sf.with_name(sf.name + ".subjects").unlink(missing_ok=True)
+            if sf is not None:
+                self.f.mkdir(parents=True, exist_ok=True)
+                self.fwrite(sf, FloodState(n, 0, "-", iv, subject))
+                sf.with_name(sf.name + ".subjects").unlink(missing_ok=True)
             self.out.det(f"sent: {subject}")
             return None
         return "not queued"
@@ -1596,7 +1613,9 @@ def relay_format(c: Config, host: str, raw: bytes) -> Formatted:
             refused += f"[refused From: {a}] "
     sent_subj = f"[{host}] {refused}{subj}"
     body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
-    head = f"From: {frm}\nTo: {to}\nSubject: {sent_subj}\nX-My-Warn-Host: {host}\n\n"
+    prio = str(msg.get("X-My-Warn-Prio", "")).strip() == "1"
+    prio_hdrs = "X-My-Warn-Prio: 1\nImportance: high\nX-Priority: 1\n" if prio else ""
+    head = f"From: {frm}\nTo: {to}\nSubject: {sent_subj}\nX-My-Warn-Host: {host}\n{prio_hdrs}\n"
     return Formatted(head.encode() + body, frm, to, sent_subj, str(msg.get("X-My-Warn-Exempt", "")) != "1")
 
 
@@ -1717,7 +1736,8 @@ def cmd_warn(c: Config, out: Out, args: list[str]) -> int:
     the queue is untouched."""
     must = "--must-send" in args
     no_queue = "--no-queue" in args
-    args = [a for a in args if a not in ("--must-send", "--no-queue")]
+    prio = "--prio" in args
+    args = [a for a in args if a not in ("--must-send", "--no-queue", "--prio")]
     q = Queue(c, out)
     raw = read_stdin()
     if args[:1] == ["-t"]:
@@ -1733,12 +1753,12 @@ def cmd_warn(c: Config, out: Out, args: list[str]) -> int:
         subj, body, to, frm = " ".join(args), raw, "", ""
     if no_queue:
         send, way = sender(c, out, queued=False)
-        why = q.send_now(subj, body, send, to, frm)
+        why = q.send_now(subj, body, send, to, frm, prio=prio)
         if why is None:
             out.msg(f"sent {way}")
             return 0
         raise Err("359", f"warn --no-queue: not sent -- {why}", EX_TEMPFAIL)
-    q.enqueue(subj, body, False, to, frm)
+    q.enqueue(subj, body, False, to, frm, prio=prio)
     return warning_out(c, out, q, must)
 
 
@@ -10783,11 +10803,31 @@ class TriageDay:
 
 
 @dataclass
+class PrioState:
+    """One sender's mutable --prio state persisted in triage.json."""
+    passed: list[int] = field(default_factory=lambda: list[int]())
+    held: int = 0
+    first_held: int = 0
+    last_held: int = 0
+    alerted: int = 0
+    alerted_held: int = 0
+    subjects: list[str] = field(default_factory=lambda: list[str]())
+
+    def snapshot(self) -> tr.PrioSender:
+        return tr.PrioSender(tuple(self.passed), self.held, self.first_held, self.last_held,
+                             self.alerted, self.alerted_held, tuple(self.subjects))
+
+
+PRIO_BURST_ALERT: Final = 10  # held --prio mails from one sender that trigger the broken-sender alert at once
+
+
+@dataclass
 class TriageState:
     held: list[tr.Held] = field(default_factory=lambda: list[tr.Held]())
     open: list[tr.Open] = field(default_factory=lambda: list[tr.Open]())  # problems passed, not recovered
     days: dict[str, TriageDay] = field(default_factory=lambda: dict[str, TriageDay]())
     since: int = field(default_factory=lambda: int(time.time()))  # triage watches from then on
+    prio: dict[str, PrioState] = field(default_factory=lambda: dict[str, PrioState]())
 
     def day(self, d: str) -> TriageDay:
         return self.days.setdefault(d, TriageDay())
@@ -10810,18 +10850,26 @@ def triage_load(path: Path) -> TriageState:
                                   int(x["passed"]), int(x["n"]), str(x["last"]), bool(x["alerted"]))
                 for d, x in j["days"].items()}
         since = int(j["since"])
+        prio = {str(k): PrioState([int(t) for t in x.get("passed", [])], int(x.get("held", 0)),
+                                  int(x.get("first_held", 0)), int(x.get("last_held", 0)),
+                                  int(x.get("alerted", 0)), int(x.get("alerted_held", 0)),
+                                  [str(s) for s in x.get("subjects", [])])
+                for k, x in j.get("prio", {}).items()}
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise Err("039", f"triage state {path} is unreadable ({type(e).__name__}: {e}) -- warnings go to PASS_FOLDER") from e
-    return TriageState(held, opened, days, since)
+    return TriageState(held, opened, days, since, prio)
 
 
 def triage_save(path: Path, st: TriageState) -> None:
     import json
     keep = sorted(st.days)[-TRIAGE_KEEP_DAYS:]
     old = time.time() - TRIAGE_KEEP_DAYS * 86400  # an open problem nobody recovered: forgotten with its days
+    prio_keep = {k: p.__dict__ for k, p in st.prio.items()
+                 if any(t >= old for t in p.passed) or p.last_held >= old or p.alerted >= old}
     j = {"held": [h.__dict__ for h in st.held], "since": st.since,
          "open": [o.__dict__ for o in st.open if o.since >= old],
-         "days": {d: st.days[d].__dict__ for d in keep}}
+         "days": {d: st.days[d].__dict__ for d in keep},
+         "prio": prio_keep}
     write_atomic(path, (json.dumps(j, indent=1, sort_keys=True) + "\n").encode())
 
 
@@ -10932,28 +10980,58 @@ LOGGED_PASS: Final = re.compile(r"(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d  (\S+) +(.{40
 
 def logged_pass(line: str) -> tuple[str, str] | None:
     """A TRIAGE_LOG line (as triage_log wrote log_line) -> (day, sender) when
-    its mail reached PASS_FOLDER, else None. The sender is the host and the
-    subject's first word ('hub my-ai', 'vps aide'; the word after the host's
-    own name in 'hub: upload ...'); triage's own alerts are 'triage'."""
+    its mail reached PASS_FOLDER, else None."""
     m = LOGGED_PASS.match(line)
-    if not m:
-        return None
-    host, words = m.group(2), [w.strip("[]:") for w in m.group(3).split()]
-    words = words[1:] if words[:1] == [host] else words
-    return m.group(1), "triage" if host == "-" else f"{host} {words[0] if words else '?'}"
+    return (m.group(1), tr.warn_sender(m.group(2), m.group(3))) if m else None
 
 
 def decision_line(w: tr.WarnMail, v: tr.Verdict, held: list[tr.Held]) -> str:
     extra = (f" until {time.strftime('%H:%M', time.localtime(v.until))}" if v.kind == "HOLD"
              else " (flap with " + ", ".join(time.strftime('%H:%M:%S', time.localtime(h.since))
                                              for h in held if h.key in v.acks) + ")" if v.acks
-             else f" {v.reason}" if v.kind == "PASS" else "")
+             else f" {v.reason}" if v.kind == "PASS" or v.code == "R009" else "")
     return log_line(w.host, w.subject, f"{v.kind:<4} {v.code}{extra}")
 
 
 def triage_settings(c: Config) -> tr.Settings:
     return tr.Settings(frozenset(c.words("triage", "HEARTBEAT_HOSTS")), c.seconds("triage", "FLAP_WINDOW"),
-                       c.seconds("triage", "REPEAT_WINDOW"))
+                       c.seconds("triage", "REPEAT_WINDOW"), int(c.get("triage", "PRIO_MAX")),
+                       c.seconds("triage", "PRIO_WINDOW"))
+
+
+def mark_important(data: bytes) -> bytes:
+    """Ensure Importance: high and X-Priority: 1 are set on a --prio mail."""
+    msg = email.message_from_bytes(header_of(data))
+    if "X-Priority" not in msg:
+        data = with_header(data, "X-Priority: 1")
+    if "Importance" not in msg:
+        data = with_header(data, "Importance: high")
+    return data
+
+
+def prio_maybe_alert(c: Config, snd: str, ps: PrioState, now: int, force_due: bool = False) -> bool:
+    """Send ONE broken-sender alert into PASS_FOLDER for SND's current
+    PRIO_WINDOW burst of held --prio mails. Never sends a second alert for
+    the same burst."""
+    win = c.seconds("triage", "PRIO_WINDOW")
+    if ps.held <= 0 or ps.alerted > 0 or (ps.first_held and now - ps.first_held >= win):
+        return False
+    if not (force_due or ps.held >= PRIO_BURST_ALERT or now - ps.first_held >= min(60, max(1, win // 2))):
+        return False
+    wf = c.get("triage", "WARN_FOLDER")
+    pmax = int(c.get("triage", "PRIO_MAX"))
+    pwin = c.get("triage", "PRIO_WINDOW")
+    samples = "\n".join(f"  - {s}" for s in ps.subjects)
+    body = (f"Sender '{snd}' looks broken: it exceeded --prio ({pmax} per {pwin}); "
+            f"{ps.held} --prio warning(s) held read in {wf} so far (further --prio mails from "
+            f"this sender during the window stay in {wf}, none lost).\n"
+            + (f"\nSubjects seen:\n{samples}\n" if samples else ""))
+    attention_alert(c, f"my-mail triage: broken --prio sender {snd} ({ps.held} held in {wf})",
+                    body, "triage's own alert")
+    triage_log(c, log_line("-", f"broken --prio sender {snd}: {ps.held} held", "PASS triage"))
+    ps.alerted = now
+    ps.alerted_held = ps.held
+    return True
 
 
 def triage_passed(c: Config, st: TriageState, data: bytes, header: str, problem: str, now: int) -> None:
@@ -11008,11 +11086,12 @@ def warn_in(c: Config, data: bytes, mid: str, account: str) -> str:
     return ""
 
 
-def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str) -> str:
+def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str, now: int | None = None) -> str:
     """A warning: filed into WARN_FOLDER (a failure there is deliver's
-    temporary failure), handed to WARN_IN unless it is a pair's recovery
-    -- taken: read, and that is all -- else judged; whatever goes wrong after the filing, the mail is
-    copied into PASS_FOLDER -- doubt means it needs you."""
+    temporary failure), handed to WARN_IN unless it is a pair's recovery or a
+    proven --prio warning -- taken: read, and that is all -- else judged;
+    whatever goes wrong after the filing, the mail is copied into PASS_FOLDER
+    -- doubt means it needs you."""
     md = maildir_of(c)
     try:
         p = maildir_put(md / c.get("triage", "WARN_FOLDER"), data, mid)
@@ -11024,9 +11103,11 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str) -> 
     # a long subject is one TRIAGE_LOG line and the rules match it as sent
     subj = re.sub(r"[\x00-\x1f\x7f]", " ", re.sub(r"\r?\n", "", str(msg.get("Subject", "")))).strip()
     subj = subj[len(f"[{host}] "):] if subj.startswith(f"[{host}] ") else subj
-    # a pair's recovery needs nobody: no WARN_IN item -- R005 acknowledges it and closes its problem
+    proven = origin_proven(c, msg)
+    prio_hdr = str(msg.get("X-My-Warn-Prio", "")).strip() == "1"
+    # a pair's recovery needs nobody, and a proven --prio goes straight to triage (R009)
     pair = tr.pair_of(subj)
-    if (pair is None or pair[0] != "recovery") and (taken := warn_in(c, data, mid, account)):
+    if not (proven and prio_hdr) and (pair is None or pair[0] != "recovery") and (taken := warn_in(c, data, mid, account)):
         mark_read(p)
         line = log_line(host, subj, f"TAKEN {taken}")
         try:
@@ -11034,14 +11115,18 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str) -> 
         except OSError as e:
             deliver_log(c, account, mid, f"triage log not written: {e}")
         return f"triage: {line}"
-    now = int(time.time())
-    w = tr.WarnMail(p.name, host, subj, origin_proven(c, msg), now)
+    now = int(time.time()) if now is None else now
+    w = tr.WarnMail(p.name, host, subj, proven, now, prio_hdr)
     try:
         sd = user_path(c, "triage", "TRIAGE_STATE")
         with TriageLock(sd):
             st = triage_load(sd / "triage.json")
-            v = tr.decide(w, tr.Known(tuple(st.held), tuple(st.open)), triage_settings(c))
-            d = st.day(today())
+            settings = triage_settings(c)
+            known = tr.Known(tuple(st.held), tuple(st.open),
+                             tuple((k, ps.snapshot()) for k, ps in st.prio.items()))
+            v = tr.decide(w, known, settings)
+            day_str = time.strftime("%Y-%m-%d", time.localtime(now))
+            d = st.day(day_str)
             d.n += 1
             if v.kind == "ACK":
                 d.ack += 1
@@ -11053,16 +11138,35 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str) -> 
                         mark_read(q)
                 if v.code == "R002":
                     cd = counted_day(msg, now)
-                    st.day(cd).hb.setdefault(host, hm() if cd == today() else "late")
+                    st.day(cd).hb.setdefault(host, hm() if cd == day_str else "late")
                 if v.code == "R005" and v.problem:
                     triage_recovered(c, st, v.problem)
+                if v.code == "R009":
+                    snd = tr.warn_sender(host, subj)
+                    ps = st.prio.setdefault(snd, PrioState())
+                    if not ps.first_held or now - ps.first_held >= settings.prio_window:
+                        ps.held = 0
+                        ps.first_held = now
+                        ps.subjects = []
+                        ps.alerted = 0
+                        ps.alerted_held = 0
+                    ps.held += 1
+                    ps.last_held = now
+                    if subj not in ps.subjects and len(ps.subjects) < 5:
+                        ps.subjects.append(subj)
+                    prio_maybe_alert(c, snd, ps, now)
             elif v.kind == "HOLD":
                 d.hold += 1
                 st.held.append(tr.Held(p.name, host, subj, v.code, now, v.until, v.problem))
             else:
                 d.passed += 1
-                triage_passed(c, st, data, f"X-My-Mail-Triage: PASS {v.code} {v.reason}", v.problem, now)
+                out_data = mark_important(data) if v.code == "R009" else data
+                triage_passed(c, st, out_data, f"X-My-Mail-Triage: PASS {v.code} {v.reason}", v.problem, now)
                 mark_read(p)
+                if v.code == "R009":
+                    snd = tr.warn_sender(host, subj)
+                    ps = st.prio.setdefault(snd, PrioState())
+                    ps.passed = [t for t in ps.passed if now - t < settings.prio_window] + [now]
             line = decision_line(w, v, st.held)
             st.held = [h for h in st.held if h.key not in v.acks]
             triage_save(sd / "triage.json", st)
@@ -11154,6 +11258,9 @@ def cmd_triage(c: Config, out: Out, args: list[str]) -> int:
                                    + ("" if p is not None else " (gone from the warn folder)")))
             out.msg(f"triage: released {h.host} '{h.subject}' -> {c.get('triage', 'PASS_FOLDER')}")
         st.held = [h for h in st.held if h.until > now]
+        for snd, ps in list(st.prio.items()):
+            if prio_maybe_alert(c, snd, ps, now, force_due=True):
+                out.msg(f"triage: broken --prio sender alerted: {snd} ({ps.held} held)")
         d = st.day(today())
         hosts = c.words("triage", "HEARTBEAT_HOSTS")
         if hosts and not d.alerted and watched(c, today(), st.since) \
@@ -12691,7 +12798,7 @@ SEND_SYNOPSIS: Final = "[[[<FROM>] <TO>] <SUBJECT>] <BODY>"
 ADDRESS: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 # the queue's own headers: a queued SMTP mail goes out without them
 QUEUE_HEADERS: Final = ("X-My-Warn-Queued", "X-My-Warn-Retries", "X-My-Warn-Exempt", "X-My-Warn-Via",
-                        "X-My-Mail-Smtp", "X-My-Mail-Rcpt")
+                        "X-My-Warn-Prio", "X-My-Mail-Smtp", "X-My-Mail-Rcpt")
 
 
 @dataclass(frozen=True)
@@ -16412,7 +16519,7 @@ _my-mail() {
     verb) _describe -t verbs 'my-mail verb' verbs -- macros ;;
     args)
       case $words[1] in
-        warn) _arguments '-t[a whole mail on stdin]' '--must-send[exit 75 when only queued]' '--no-queue[send now or exit 75 without queueing]' '1::subject:' ;;
+        warn) _arguments '-t[a whole mail on stdin]' '--prio[straight to PASS_FOLDER, marked important; per-sender limit]' '--must-send[exit 75 when only queued]' '--no-queue[send now or exit 75 without queueing]' '1::subject:' ;;
         send) _arguments '--from[the sender]:address:' '*--to[a recipient]:address:' '*--cc[a Cc]:address:' \
           '*--bcc[a Bcc]:address:' '*--attach[attach a file]:file:_files' '*::subject, body:' ;;
         deliver) _arguments '--account[the account it came from]:account:' ;;
@@ -18392,6 +18499,131 @@ def t_triage_local(w: World, check: Checks) -> None:
     w.run("deliver", "--account", "local", stdin=hop)
     check("triage: one Received: by another host -> not proven (PASS R001), in Mine",
           any("PASS R001" in p.read_text() for p in w.files("md/.Mine/new")) and not w.files("md/new"))
+
+
+def t_warn_prio(w: World, check: Checks) -> None:
+    """Task E: warn --prio goes straight to PASS_FOLDER marked important, with
+    a per-sender limit so a broken sender spamming every 2 s for 10 min gets
+    one through + one broken-sender alert while a healthy sender passes."""
+    t = w.t
+    # 1. CLI + Queue + relay_format: --prio bypasses FLOOD_LIMITS and marks important
+    r1 = w.run("warn", "--prio", "tool-a: first alert", stdin=b"a1\n")
+    r2 = w.run("warn", "--prio", "tool-b: healthy alert", stdin=b"b1\n")
+    r3 = w.run("warn", "--prio", "--no-queue", "tool-c: noq", stdin=b"c1\n")
+    r4 = w.run("warn", "--prio", "--must-send", "-t", stdin=b"Subject: tool-d: whole\n\nd1\n")
+    sink = w.read("sink")
+    check(f"warn --prio: sent via CLI (--prio, --no-queue, --must-send -t), bypasses FLOOD_LIMITS "
+          f"[rcs {r1.returncode},{r2.returncode},{r3.returncode},{r4.returncode}]",
+          all(r.returncode == 0 for r in (r1, r2, r3, r4)) and not w.queued()
+          and sink.count("X-My-Warn-Prio: 1") == 4
+          and all(s in sink for s in ("tool-a: first alert", "tool-b: healthy alert",
+                                      "tool-c: noq", "tool-d: whole")))
+    c = load_config(str(w.conf))
+    rf = relay_format(c, "laptop", b"X-My-Warn-Prio: 1\nSubject: tool-a: urgent\n\nbody\n")
+    check("warn --prio: relay_format marks the mail important (Importance: high, X-Priority: 1) and keeps it counted",
+          rf.counted and b"X-My-Warn-Prio: 1\n" in rf.mail and b"Importance: high\n" in rf.mail
+          and b"X-Priority: 1\n" in rf.mail)
+
+    def prio_mail(host: str, subject: str, proven: bool = True, extra: str = "", marked: bool = True) -> bytes:
+        base = warning(host, subject, proven=proven, extra=extra)
+        base = with_header(base, "X-My-Warn-Prio: 1")
+        if marked:
+            base = with_header(with_header(base, "Importance: high"), "X-Priority: 1")
+        return base
+
+    def mine() -> list[str]:
+        return [p.read_text() for p in w.files("md/.Mine/new") + w.files("md/.Mine/cur")]
+
+    def reset_triage() -> None:
+        for name in ("md", "ts", "tl", "arch"):
+            shutil.rmtree(t / name, ignore_errors=True)
+        (t / "arch").mkdir()
+
+    # 2. deliver: proven --prio bypasses WARN_IN and R004 hold, lands in Mine marked important; unproven -> R001
+    reset_triage()
+    w.add_conf(f"[relay]\nDKIM_DOMAIN = site.test\n[triage]\nWARN_IN = {t}/warn-in")
+    w.script("warn-in", 'echo " >>> taken" && exit 0\n')
+    r = w.run("deliver", "--account", "mbox",
+              stdin=prio_mail("laptop", "vps unreachable since 09:38 [ssh rc 255]", marked=False))
+    got = mine()
+    check(f"warn --prio deliver: proven --prio bypasses WARN_IN and R004, lands in Mine marked important "
+          f"[rc {r.returncode}, {len(got)} in Mine]",
+          r.returncode == 0 and len(got) == 1 and "X-My-Mail-Triage: PASS R009" in got[0]
+          and "Importance: high" in got[0] and "X-Priority: 1" in got[0]
+          and len(w.files("md/.warn/cur")) == 1 and not w.files("md/.warn/new")
+          and not w.files("md/new"))
+    # unproven --prio still goes through WARN_IN / R001 (never R009)
+    w.script("warn-in", "exit 3\n")
+    r = w.run("deliver", "--account", "mbox",
+              stdin=prio_mail("laptop", "tool-x: spoofed", proven=False, marked=False))
+    got = mine()
+    check("warn --prio deliver: unproven --prio hits R001, not R009, and is not marked important",
+          r.returncode == 0 and any("PASS R001" in m and "Importance: high" not in m for m in got))
+
+    # 3. 300-mail loop (SAME subject, every 2s for 10 min) + healthy second sender
+    reset_triage()
+    c = load_config(str(w.conf))
+    t0 = int(time.time()) - 700
+    out = Out(quiet=True)
+    for i in range(300):
+        triage_deliver(c, out, prio_mail("laptop", "broken-same: disk hot", extra=f"s{i}"),
+                       f"ps{i:03d}", "mbox", now=t0 + i * 2)
+        if i == 60:
+            triage_deliver(c, out, prio_mail("laptop", "healthy-one: backup ok", extra="h1"),
+                           "ph1", "mbox", now=t0 + i * 2)
+    w.run("-Q", "triage")
+    got = mine()
+    alerts = [m for m in got if "broken --prio sender laptop broken-same" in m]
+    firsts = [m for m in got if "Subject: [laptop] broken-same: disk hot" in m]
+    healthy = [m for m in got if "Subject: [laptop] healthy-one: backup ok" in m]
+    log = w.read("tl/triage.log")
+    check(f"warn --prio 300x same subject (2s/10m): 1st important + 1 broken-sender alert + healthy passes, never 300 "
+          f"[Mine={len(got)}, first={len(firsts)}, alert={len(alerts)}, healthy={len(healthy)}]",
+          len(got) == 3 and len(firsts) == 1 and len(alerts) == 1 and len(healthy) == 1
+          and "Importance: high" in firsts[0] and "X-Priority: 1" in firsts[0]
+          and "Importance: high" in healthy[0] and "held" in alerts[0]
+          and len(w.files("md/.warn/cur")) == 301 and not w.files("md/.warn/new")
+          and log.count("ACK  R009") == 299 and "prio limit" in log and not w.files("md/new"))
+
+    # 4. 300-mail loop (NEW non-numeric subject each time, every 2s for 10 min) + healthy second sender
+    reset_triage()
+    for i in range(300):
+        tag = f"{chr(97 + i // 26)}{chr(97 + i % 26)}"
+        triage_deliver(c, out, prio_mail("laptop", f"broken-uniq: fault-{tag}", extra=f"u{i}"),
+                       f"pu{i:03d}", "mbox", now=t0 + i * 2)
+        if i == 60:
+            triage_deliver(c, out, prio_mail("laptop", "healthy-two: cert due", extra="h2"),
+                           "ph2", "mbox", now=t0 + i * 2)
+    w.run("-Q", "triage")
+    got = mine()
+    alerts = [m for m in got if "broken --prio sender laptop broken-uniq" in m]
+    firsts = [m for m in got if "broken-uniq: fault-aa" in m]
+    healthy = [m for m in got if "healthy-two: cert due" in m]
+    log = w.read("tl/triage.log")
+    check(f"warn --prio 300x new subject (2s/10m): 1st important + 1 broken-sender alert + healthy passes, never 300 "
+          f"[Mine={len(got)}, first={len(firsts)}, alert={len(alerts)}, healthy={len(healthy)}]",
+          len(got) == 3 and len(firsts) == 1 and len(alerts) == 1 and len(healthy) == 1
+          and "Importance: high" in firsts[0] and "X-Priority: 1" in firsts[0]
+          and "Importance: high" in healthy[0] and "held" in alerts[0]
+          and len(w.files("md/.warn/cur")) == 301 and not w.files("md/.warn/new")
+          and log.count("ACK  R009") == 299 and "prio limit" in log and not w.files("md/new"))
+
+    # 5. Configurable PRIO_MAX = 2 + low-count hold flushed once by cmd_triage
+    reset_triage()
+    w.add_conf("[triage]\nPRIO_MAX = 2\nPRIO_WINDOW = 1h")
+    c2 = load_config(str(w.conf))
+    t1 = int(time.time()) - 10
+    for idx, word in enumerate(("alpha", "beta", "gamma")):
+        triage_deliver(c2, out, prio_mail("laptop", f"burst-low: {word}", extra=f"l{idx}"),
+                       f"pl{idx}", "mbox", now=t1 + idx * 2)
+    check(f"warn --prio PRIO_MAX=2: first 2 pass, 3rd held in .warn before alert fires [Mine={len(mine())}]",
+          len(mine()) == 2 and len(w.files("md/.warn/cur")) == 3)
+    w.run("-Q", "triage")
+    w.run("-Q", "triage")
+    alerts = [m for m in mine() if "broken --prio sender laptop burst-low" in m]
+    check(f"warn --prio cmd_triage: low-count hold fires ONE alert naming sender and count (no duplicate) "
+          f"[alerts={len(alerts)}]",
+          len(alerts) == 1 and "(1 held in .warn)" in alerts[0] and "1 --prio warning(s) held" in alerts[0])
 
 
 def t_rules_tested(w: World, check: Checks) -> None:
@@ -29942,7 +30174,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
           r.returncode == 1 and b"ERROR 319" in r.stderr)
 
 
-TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
+TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "warn_prio", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
                 "probe", "test_mail", "local", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
@@ -30278,6 +30510,11 @@ Everyday:
                       send a report, a pace or a "still fine": show it when
                       asked
   warn -t            read a whole mail from stdin (Subject:, To:, From:, body)
+  warn --prio ...    ask for straight delivery into PASS_FOLDER (Mine) at once,
+                     marked important (Importance: high, X-Priority: 1) -- at
+                     most [triage] PRIO_MAX per sender within PRIO_WINDOW;
+                     excess or repeats stay read in WARN_FOLDER and one alert
+                     names the broken sender and how many were held
   warn --must-send ...   the same, but exit 75 when it could only be queued
                       (it still goes later) -- for a caller's --test-mail
   warn --no-queue ... send now or not at all: exit 0 sent, exit 75 and nothing

@@ -23,7 +23,7 @@ server with a public address), `laptop` and `desktop` only send warnings.
 - **Sieve** (`sieve`, `sieve edit`, `push`, `pull`) -- the filters of this
   host's dovecot and of mailbox.org, each a record committed in
   a git work tree (SIEVE).
-- **Warnings** (`warn`, `warn -t`, `warn --must-send` (exit 75 when it could only be queued -- for a
+- **Warnings** (`warn`, `warn -t`, `warn --prio` (priority mail straight to `PASS_FOLDER` marked important, per-sender limited), `warn --must-send` (exit 75 when it could only be queued -- for a
   caller's `--test-mail`), `warn --no-queue` (send now or exit 75 without queueing), `flush`, `heartbeat`, `status`, `probe`,
   `watch`; on the relay `accept`) -- to the relay
   through the relay transport (`[warn] REMOTE_ACCESS run mail`, its profile
@@ -284,8 +284,17 @@ instead of bouncing it.
 
 ## TRIAGE (the mailbox host)
 
-Every tool mails through `my-mail warn`, and triage alone decides who sees
-it: no header says "for the user" or "for information".
+Every tool mails through `my-mail warn`, and triage has the last word on what
+reaches you. A sender may ask for a priority mail with `my-mail warn --prio`
+(`X-My-Warn-Prio: 1`, `Importance: high`, `X-Priority: 1`): a proven `--prio`
+mail bypasses `WARN_IN` and `HOLD` and goes straight into `PASS_FOLDER` at
+once, marked important -- up to `[triage] PRIO_MAX` (1) per sender within
+`[triage] PRIO_WINDOW` (1h), whatever the subject. Further `--prio` mails from
+that sender (or repeats of an open problem) are never lost: they stay read in
+`WARN_FOLDER` with the reason in `TRIAGE_LOG`, and one alert into
+`PASS_FOLDER` names the broken sender and how many were held while other
+senders still get through. Everything without `--prio` is judged by triage
+alone.
 
 - `[triage] WARN_FOLDER` (`.warn`) keeps every warning, read once judged --
   the folder for information: kept, never your attention.
@@ -330,6 +339,7 @@ the mailbox host's.
 | R002 | `[<host>] [heartbeat]`, the host in `HEARTBEAT_HOSTS` | ACK; counted for the day it was queued |
 | R003 | a heartbeat from a host not in `HEARTBEAT_HOSTS` | PASS |
 | R006 | a test mail | PASS, every one (it must be seen to arrive) |
+| R009 | a proven `--prio` mail (`X-My-Warn-Prio: 1`) | PASS at once (marked important) up to `PRIO_MAX` per sender in `PRIO_WINDOW` and not an open repeat; else ACK (kept in `WARN_FOLDER`, one broken-sender alert) |
 | R008 | a state documented: dnf-automatic's `update report`, aide's `now in the baseline` | ACK |
 | R005 | a pair's RECOVERY (below), from the same sender | ACK; its problem, held: ACK too; passed: its copy in `Mine` marked read |
 | R007 | the same PROBLEM again while it is held, or passed less than `REPEAT_WINDOW` ago | ACK -- you have it |
