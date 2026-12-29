@@ -729,7 +729,8 @@ nothing leaves the host.
   goes to the archive folder the rule gives it and into the live folders
   `--sieve` files it in; a mail the script discards goes into the archive
   only. A mail of a Sent folder (`Sent`, `Sent Items`, `Sent Messages`,
-  `Gesendet`, `Envoyés`, an archive's `.OUTGOING`, in any case) goes to
+  `Sent Mail`, `sent-mail`, `Gesendet`, `Envoyés`, an archive's `.OUTGOING`,
+  and subfolders beneath them, in any case) goes to
   `.OUTGOING` and to the one live folder dovecot marks `\Sent` -- none, or
   more than one, is refused. The same ID in two sources is copied once, from
   the first source given. Each copy is stamped (`My-Mail-ID`, `My-Mail-Sum`),

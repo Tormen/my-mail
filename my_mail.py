@@ -6377,8 +6377,10 @@ def cmd_merge(c: Callable[[], Config], out: Out, args: list[str]) -> int:
 
 LOCATE_SYNOPSIS: Final = f"{SCRIPT_NAME} mailbox locate [<PATH>...]"
 RESTORE_SYNOPSIS: Final = f"{SCRIPT_NAME} mailbox merge --restore <SOURCE>... [go]"
-# a folder of sent mail by its own name (any case): mail clients' names, and the archive's .OUTGOING
-SENT_LEAVES: Final = frozenset({"sent", "sent items", "sent messages", "gesendet", "envoyés", "outgoing"})
+# a folder of sent mail by its own name or enclosing mail folder (any case): mail clients' names, and the archive's .OUTGOING
+SENT_LEAVES: Final = frozenset({"sent", "sent items", "sent messages", "sent mail", "sent-mail",
+                                "gesendet", "envoyés", "outgoing"})
+SENT_MAIL_YEAR: Final = re.compile(r"(?:\d{4}[_-])?sent[-_ ]?mail(?:[_-]\d{4})?")
 LOCATE_IMAGES: Final = (".dmg", ".sparseimage", ".sparsebundle", ".iso", ".img")
 LOCATE_PACKED: Final = (".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z", ".rar")
 LOCATE_BATCH: Final = 500  # mails per commit of locate's state, and per write of a restore
@@ -6398,16 +6400,35 @@ LOC_RANK: Final[dict[LocState, int]] = {"reference": 0, "protected": 1, "convers
 LOC_LEFT_OUT: Final[frozenset[LocState]] = frozenset({"conversion", "unpacking", "mount", "unreadable", "unavailable"})
 
 
-def is_sent_folder(p: Path) -> bool:
-    """Does P hold sent mail, by its own name: Sent, Sent Items, Sent
-    Messages, Gesendet, Envoyés or the archive's .OUTGOING, any case -- a
-    maildir++ '.A.Sent' by its last level, an mbox 'Sent.mbox' without
-    the extension."""
-    name = own_name(folder_name(p.name)) if p.name.startswith(".") else p.name
-    for ext in (".mbox", ".mbx"):
+def _sent_name(name: str) -> bool:
+    """Does one folder-name level (without .mbox/.mbx/.sbd) name a Sent folder?"""
+    for ext in (".mbox", ".mbx", ".sbd"):
         if name.casefold().endswith(ext):
             name = name[:-len(ext)]
-    return unicodedata.normalize("NFC", name).casefold() in SENT_LEAVES
+    s = unicodedata.normalize("NFC", name).casefold()
+    return s in SENT_LEAVES or SENT_MAIL_YEAR.fullmatch(s) is not None
+
+
+def is_sent_folder(p: Path) -> bool:
+    """Does P hold sent mail, by its own name or an enclosing mail folder's
+    name: Sent, Sent Items, Sent Messages, Sent Mail, sent-mail (including
+    YYYY_sent-mail), Gesendet, Envoyés or the archive's .OUTGOING, any case
+    -- a maildir++ '.A.Sent' or '.ARCHIVE.sent-mail.2005_sent-mail' by any of
+    its levels, a nested subfolder like '.Sent Items/.2014' or 'Sent.sbd/2014'
+    by its enclosing Sent folder, an mbox 'Sent.mbox' without the extension."""
+    def parts(name: str) -> list[str]:
+        return levels(folder_name(name)) if name.startswith(".") else [name]
+
+    if any(_sent_name(seg) for seg in parts(p.name)):
+        return True
+    cur = p.parent
+    while cur != cur.parent:
+        if not (cur.name.startswith(".") or cur.name.casefold().endswith(".sbd") or (cur / "cur").is_dir()):
+            break
+        if any(_sent_name(seg) for seg in parts(cur.name)):
+            return True
+        cur = cur.parent
+    return False
 
 
 def unquoted_id(raw: bytes) -> str:
@@ -29945,6 +29966,25 @@ def t_mailbox_restore(w: World, check: Checks) -> None:
         check(f"merge --restore {src.parent.name}/{src.name}, a destination's folder: refused "
               f"[{r.stderr.decode().strip()}]",
               r.returncode == 2 and b"ERROR 343" in r.stderr and why.encode() in r.stderr)
+    # Task H: Gmail .Sent Mail, nested .Sent Items/.2014, and .ARCHIVE.sent-mail.2005_sent-mail all route to Sent
+    gm_sent = t / "work" / ".[Gmail]" / ".Sent Mail"
+    sub_sent = t / "work" / ".Sent Items" / ".2014"
+    arc_sent = t / "oldmd" / ".ARCHIVE.sent-mail.2005_sent-mail"
+    for d, k in ((gm_sent, "gm1"), (sub_sent, "si1"), (arc_sent, "sa1")):
+        md_put(d, k, mb_mail(k), "S")
+    check("is_sent_folder: recognizes Sent Mail, nested Sent subfolders, sent-mail/YYYY_sent-mail and Sent.sbd; "
+          "rejects non-Sent names and plain non-maildir parents",
+          all(is_sent_folder(p) for p in (gm_sent, sub_sent, arc_sent, t / "oldmd" / ".ARCHIVE.sent-mail",
+                                          t / "tb" / "Sent.sbd" / "2014", t / "x" / "2005_sent-mail"))
+          and not any(is_sent_folder(p) for p in (t / "oldmd" / ".resent", t / "oldmd" / ".consent",
+                                                  t / "plain" / "Sent" / "Inbox", t / "oldmd" / ".ARCHIVE.inbox")))
+    r = w.run("mailbox", "merge", "--restore", str(gm_sent), str(sub_sent), str(arc_sent), "go")
+    ao2, ai2, ls2, li2 = where(arch / ".OUTGOING"), where(arch / ".INCOMING"), where(md / ".Sent"), where(md)
+    sent_ids = {mail_id(mb_mail(k)) for k in ("gm1", "si1", "sa1")}
+    check(f"merge --restore go: .Sent Mail, .Sent Items/.2014 and .ARCHIVE.sent-mail.2005_sent-mail all go to "
+          f".OUTGOING and live Sent (never .INCOMING or INBOX) [rc {r.returncode}]",
+          r.returncode == 0 and sent_ids <= set(ao2) and sent_ids <= set(ls2)
+          and not (sent_ids & set(ai2)) and not (sent_ids & set(li2)))
     w.add_conf("[mailhost]\nOUTBOUND_BCC =\n")
     r = w.run("mailbox", "merge", "--restore", str(old))
     check(f"merge --restore without OUTBOUND_BCC: refused, as merge into the archive is [{r.stderr.decode().strip()}]",
@@ -30342,8 +30382,9 @@ MAILBOX_HELP: Final = """\
                       archive by the rule and into the folders [sieve]
                       DEFAULT_SERVER's FILE script stores it in (a discarded
                       one: the archive only), a Sent folder's (Sent, Sent
-                      Items, Sent Messages, Gesendet, Envoyés, an archive's
-                      .OUTGOING, any case) into .OUTGOING and the one folder
+                      Items, Sent Messages, Sent Mail, sent-mail, Gesendet,
+                      Envoyés, an archive's .OUTGOING, and subfolders beneath
+                      them, any case) into .OUTGOING and the one folder
                       of MAILDIR dovecot marks \\Sent; the same ID once,
                       the first source winning; each copy stamped, flags and
                       received date kept, every copy in MAILDIR marked read
