@@ -12648,8 +12648,8 @@ def checked_password(raw: bytes) -> str:
 def echo_off(fd: int) -> Generator[None, None, None]:
     """The terminal FD's echo off for as long as it lasts, restored after --
     on Ctrl-C too: password set's guards fetch over ssh first, and a password
-    typed ahead while they run must not show (the prompt's TCSAFLUSH then
-    drops it)."""
+    typed ahead while they run must not show (my_term.drop_pending then drops
+    it)."""
     import termios
     old = termios.tcgetattr(fd)
     new = termios.tcgetattr(fd)
@@ -12661,35 +12661,38 @@ def echo_off(fd: int) -> Generator[None, None, None]:
         termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
-def ask_hidden(fd: int, prompt: str) -> bytes:
-    """One line typed at the terminal FD, with its line end, never shown: the
-    echo off while it is typed, on again after -- on Ctrl-C too."""
-    import termios
-    os.write(fd, prompt.encode())
-    old = termios.tcgetattr(fd)
-    new = termios.tcgetattr(fd)
-    new[3] = new[3] & ~termios.ECHO
-    termios.tcsetattr(fd, termios.TCSAFLUSH, new)
-    data = b""
+def ask_secret(prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
+    """One hidden line at the terminal through my_term.secret, never echoed
+    and never recorded. Any leading lines of PROMPT before its last newline are
+    printed first (my_term.secret takes one printable prompt line), and
+    typed-ahead input is dropped before reading."""
+    import my_term
+    src = sys.stdin if stdin is None else stdin
+    if stdout is not None:
+        out = stdout
+    elif src.isatty():
+        out = sys.stdout if sys.stdout.isatty() else sys.stderr
+    else:
+        out = sys.stdout
+    if src.isatty():
+        my_term.drop_pending(src.fileno())
+    head, sep, tail = prompt.rpartition("\n")
+    if sep:
+        out.write(head + "\n")
+        out.flush()
     try:
-        while not data.endswith(b"\n"):
-            ch = os.read(fd, 1)
-            if not ch:
-                break
-            data += ch
-    finally:
-        termios.tcsetattr(fd, termios.TCSAFLUSH, old)
-        os.write(fd, b"\n")
-    return data
+        return my_term.secret(tail, src, out)
+    except EOFError:
+        return ""
 
 
-def typed_twice(fd: int, prompt: str) -> str:
-    """Read and confirm a password at the terminal with echo off."""
-    a = ask_hidden(fd, prompt)
-    b = ask_hidden(fd, "again: ")
-    if a.rstrip(b"\r\n") != b.rstrip(b"\r\n"):
+def typed_twice(prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
+    """Read and confirm a password at the terminal through my_term.secret."""
+    a = ask_secret(prompt, stdin, stdout)
+    b = ask_secret("again: ", stdin, stdout)
+    if a != b:
         raise Err("135", "password set: the two did not match -- nothing written")
-    return checked_password(a)
+    return checked_password(a.encode("utf-8"))
 
 
 def read_password(prompt: str) -> str:
@@ -12699,11 +12702,7 @@ def read_password(prompt: str) -> str:
         if sys.stdin.buffer.read(1):
             raise Err("134", "password set: more than one line on stdin -- exactly one, the password; nothing written")
         return checked_password(line)
-    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-    try:
-        return typed_twice(fd, prompt)
-    finally:
-        os.close(fd)
+    return typed_twice(prompt)
 
 
 # dovecot's PBKDF2 scheme, made with hashlib (Python 3.13 has no crypt, and
@@ -12759,22 +12758,20 @@ def hash_verifies(doveadm: str, hashed: str, password: str) -> bool:
                      f"{last}; nothing written")
 
 
-def new_hash(label: str) -> str:
+def new_hash(label: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
     """An existing dovecot hash for LABEL -- one line: at the terminal typed
-    once (echo off: what it is copied from is no business of the screen),
-    else exactly one line from stdin. Not '{SCHEME}...' as passwd-file takes
-    it, or a cleartext scheme: refused, the line never shown."""
-    if sys.stdin.isatty():
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-        try:
-            raw = ask_hidden(fd, f"the existing hash of {label}: ")
-        finally:
-            os.close(fd)
+    once through my_term.secret (echo off: what it is copied from is no
+    business of the screen), else exactly one line from stdin. Not '{SCHEME}...'
+    as passwd-file takes it, or a cleartext scheme: refused, the line never
+    shown."""
+    src = sys.stdin if stdin is None else stdin
+    if src.isatty():
+        v = ask_secret(f"the existing hash of {label}: ", stdin, stdout)
     else:
         raw = sys.stdin.buffer.readline()
         if sys.stdin.buffer.read(1):
             raise Err("203", "password set: more than one line on stdin -- exactly one, the hash; nothing written")
-    v = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        v = raw.decode("utf-8", errors="replace").rstrip("\r\n")
     m = HASH_LINE.fullmatch(v)
     if not m or m.group(1) in NOT_HASHES:
         raise Err("182", "password set --hash: not one '{SCHEME}hash' line as dovecot's passwd-file takes it "
@@ -12905,12 +12902,8 @@ def cmd_password(c: Config, out: Out, args: list[str]) -> int:
             raise Err("138", "password set: needs root -- the record is root's (rerun under sudo)")
         if not sys.stdin.isatty():
             return password_set(c, out, args[1], as_hash="--hash" in options, change="--change" in options)
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-        try:
-            with echo_off(fd):
-                return password_set(c, out, args[1], as_hash="--hash" in options, change="--change" in options)
-        finally:
-            os.close(fd)
+        with echo_off(sys.stdin.fileno()):
+            return password_set(c, out, args[1], as_hash="--hash" in options, change="--change" in options)
     if len(args) != 1 or args[0].startswith("-"):
         raise Err("139", f"usage: {SCRIPT_NAME} password <ACCOUNT>   (or: password set {PASSWORD_SET_ARGS})", 2)
     name = args[0]
@@ -25026,12 +25019,14 @@ def t_password_refused(w: World, check: Checks) -> None:
           r.returncode == 1 and b"not committed" in r.stderr and b"hand" not in r.stderr and same())
 
 
-def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]]) -> tuple[object, bytes]:
+def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]],
+           ahead: bytes = b"") -> tuple[object, bytes]:
     """WORK run against a terminal (a pty's slave) while a typist answers each
     prompt with its line -- only once the echo is off, that is once
-    ask_hidden's TCSAFLUSH is over: typed earlier, the flush drops it. Every
-    tcsetattr on the terminal is slowed down (a loaded host), so typing on a
-    timer would lose the line. At its deadline the typist closes the
+    ask_secret's drop_pending and my_term.secret's key_mode are in place.
+    AHEAD, if given, is written before WORK starts (testing drop_pending).
+    Every tcsetattr on the terminal is slowed down (a loaded host), so typing
+    on a timer would lose the line. At its deadline the typist closes the
     terminal: a lost line fails WORK, never hangs the suite. WORK's result
     (or the Err / OSError it raised) and what the terminal showed."""
     import select
@@ -25043,7 +25038,7 @@ def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]]) ->
 
     def slow(*a: object) -> None:
         if a[0] == slave:
-            time.sleep(0.4)
+            time.sleep(0.2)
         real(*a)
 
     def typist() -> None:
@@ -25062,6 +25057,8 @@ def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]]) ->
                     at, i = hit + len(answers[i][0]), i + 1
         closed.set()
         os.close(master)
+    if ahead:
+        os.write(master, ahead)
     setattr(termios, "tcsetattr", slow)
     th = threading.Thread(target=typist)
     th.start()
@@ -25080,29 +25077,64 @@ def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]]) ->
     return got, b"".join(screen)
 
 
+@contextlib.contextmanager
+def pty_streams(fd: int) -> Generator[tuple[TextIO, TextIO], None, None]:
+    """Text stdin/stdout streams on an existing pty FD without closing FD."""
+    sin = os.fdopen(fd, "r", encoding="utf-8", closefd=False)
+    sout = os.fdopen(fd, "w", encoding="utf-8", closefd=False)
+    try:
+        yield sin, sout
+    finally:
+        sout.close()
+        sin.close()
+
+
 def t_password_tty(w: World, check: Checks) -> None:
     import termios
     pw = SENTINEL.encode()
     echo: list[int] = []
 
-    def once(fd: int) -> bytes:
-        got = ask_hidden(fd, "new password for MAIN: ")
+    def once(fd: int) -> str:
+        with pty_streams(fd) as (sin, sout):
+            got = ask_secret("new password for MAIN: ", sin, sout)
         echo.append(termios.tcgetattr(fd)[3] & termios.ECHO)
         return got
-    got, seen = on_pty(once, [(b"new password for MAIN: ", pw + b"\n")])
-    check(f"password at a terminal: the prompt shown, the password read [{seen!r}]",
-          isinstance(got, bytes) and got.rstrip(b"\n") == pw and b"new password for MAIN: " in seen)
+    got, seen = on_pty(once, [(b"new password for MAIN: ", b"\x1b_Gi=0;OK\x1b\\" + pw + b"\n")],
+                       ahead=b"stale-typed-ahead\n")
+    check(f"password at a terminal (my_term.secret): prompt shown, typed-ahead and terminal reply dropped, password read [{got!r} {seen.replace(pw, b'<PW>')!r}]",
+          got == SENTINEL and b"new password for MAIN: " in seen)
     check("password at a terminal: never echoed", pw not in seen)
     check("password at a terminal: the echo on again after", bool(echo) and bool(echo[0]))
-    got, seen = on_pty(lambda fd: typed_twice(fd, "new password for MAIN (alice@mbox.test): "),
+
+    def multiline(fd: int) -> str:
+        with pty_streams(fd) as (sin, sout):
+            return ask_secret("[account:hub] for the Dovecot login\nnew IMAP password of user on imap: ", sin, sout)
+    got, seen = on_pty(multiline, [(b"new IMAP password of user on imap: ", pw + b"\n")])
+    check(f"password at a terminal: multi-line prompt prints header line before my_term.secret [{got!r} {seen.replace(pw, b'<PW>')!r}]",
+          got == SENTINEL and b"[account:hub] for the Dovecot login" in seen
+          and b"new IMAP password of user on imap: " in seen and pw not in seen)
+
+    def twice(fd: int, prompt: str) -> str:
+        with pty_streams(fd) as (sin, sout):
+            return typed_twice(prompt, sin, sout)
+    got, seen = on_pty(lambda fd: twice(fd, "new password for MAIN (alice@mbox.test): "),
                        [(b"new password for MAIN (alice@mbox.test): ", pw + b"\n"), (b"again: ", pw + b"\n")])
     check(f"password set at a terminal: asked twice, the same both times -- it, never echoed "
           f"[{type(got).__name__} {seen.replace(pw, b'<PW>')!r}]",
           got == SENTINEL and b"again: " in seen and pw not in seen)
-    got, seen = on_pty(lambda fd: typed_twice(fd, "new password for MAIN: "),
+    got, seen = on_pty(lambda fd: twice(fd, "new password for MAIN: "),
                        [(b"new password for MAIN: ", pw + b"\n"), (b"again: ", pw + b"x\n")])
     check(f"password set at a terminal: the two differ -- ERROR 135, nothing returned [{type(got).__name__}]",
           isinstance(got, Err) and got.code == "135" and pw not in seen)
+
+    sample_hash = pbkdf2_hash(SENTINEL)
+
+    def read_h(fd: int) -> str:
+        with pty_streams(fd) as (sin, sout):
+            return new_hash("hub (user)", sin, sout)
+    got, seen = on_pty(read_h, [(b"the existing hash of hub (user): ", sample_hash.encode() + b"\n")])
+    check(f"password --hash at a terminal (my_term.secret): prompt shown, hash read, never echoed [{type(got).__name__}]",
+          got == sample_hash and b"the existing hash of hub (user): " in seen and sample_hash.encode() not in seen)
 
 
 def wconf(w: World) -> Config:
