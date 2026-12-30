@@ -1205,8 +1205,9 @@ Passwords are never in my-mail.conf, and never on a command line:
                                       them). Refused at a terminal.
     my-mail password set <ACCOUNT> [--hash] [--change]
                                       ROOT: asks for it twice at the terminal
-                                      (echo off; stdin not a terminal: one
-                                      line from stdin), writes the record,
+                                      (echo off; two that differ are asked
+                                      again; stdin not a terminal: one line
+                                      from stdin), writes the record,
                                       commits it in the secrets repository
                                       (the record alone) and pushes it, then
                                       commits global's gitlink (it alone;

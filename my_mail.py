@@ -12714,12 +12714,15 @@ def ask_secret(c: Config, out: Out, prompt: str, stdin: TextIO | None = None, st
 
 
 def typed_twice(c: Config, out: Out, prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
-    """Read and confirm a password at the terminal through my_term.secret."""
-    a = ask_secret(c, out, prompt, stdin, stdout)
-    b = ask_secret(c, out, "again: ", stdin, stdout)
-    if a != b:
-        raise Err("135", "password set: the two did not match -- nothing written")
-    return checked_password(a.encode("utf-8"))
+    """Read and confirm a password at the terminal through my_term.secret; two
+    that differ are both asked again, until they match or the person leaves
+    (Ctrl-C, Esc) -- a typo never ends an attended run."""
+    differed = ""
+    while True:
+        a = ask_secret(c, out, differed + prompt, stdin, stdout)
+        if a == ask_secret(c, out, "again: ", stdin, stdout):
+            return checked_password(a.encode("utf-8"))
+        differed = "the two did not match, nothing written -- type both again (Ctrl-C stops)\n"
 
 
 def read_password(c: Config, out: Out, prompt: str) -> str:
@@ -25214,10 +25217,14 @@ def t_password_tty(w: World, check: Checks) -> None:
     check(f"password set at a terminal: asked twice, the same both times -- it, never echoed "
           f"[{type(got).__name__} {seen.replace(pw, b'<PW>')!r}]",
           got == SENTINEL and b"again" + keys in seen and pw not in seen)
+    # step dc23e7, 2026-12-22 23:13: `password set archive --change`, the second entry mistyped -- ERROR 135
+    # ended the attended run
     got, seen = on_pty(lambda fd: twice(fd, "new password for MAIN: "),
-                       [(b"new password for MAIN" + keys, pw + b"\n"), (b"again" + keys, pw + b"x\n")])
-    check(f"password set at a terminal: the two differ -- ERROR 135, nothing returned [{type(got).__name__}]",
-          isinstance(got, Err) and got.code == "135" and pw not in seen)
+                       [(b"new password for MAIN" + keys, pw + b"\n"), (b"again" + keys, pw + b"x\n"),
+                        (b"new password for MAIN" + keys, pw + b"\n"), (b"again" + keys, pw + b"\n")])
+    check(f"password set at a terminal: the two differ -- said, both asked again, then it; never echoed "
+          f"[{type(got).__name__} {seen.replace(pw, b'<PW>')!r}]",
+          got == SENTINEL and seen.count(b"did not match") == 1 and pw not in seen)
 
     sample_hash = pbkdf2_hash(SENTINEL)
 
@@ -31266,9 +31273,10 @@ Accounts (the logins of [account:*]; passwords never on a command line):
                       password_command), no newline: root from the record,
                       a user from their copy; refused at a terminal
   password set {PASSWORD_SET_ARGS}
-                      ROOT: type the password twice at the terminal or pass
-                      one line on stdin. An existing Dovecot credential
-                      must verify or be changed explicitly with --change.
+                      ROOT: type the password twice at the terminal (two that
+                      differ are asked again) or pass one line on stdin.
+                      An existing Dovecot credential must verify or be
+                      changed explicitly with --change.
                       A Dovecot-only account keeps a {{PBKDF2}} hash; --hash
                       imports an existing {{SCHEME}} hash. The record is
                       committed and pushed, and this host's copies refreshed
