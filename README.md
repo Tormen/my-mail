@@ -205,7 +205,12 @@ instead of bouncing it.
   as the local path is PROVEN: `my-mail --test-mail` there sends a mail
   through it, waits for it in the maildir, removes it -- with every earlier
   test mail that arrived after its own test gave up on it (a deferred
-  delivery), found by its `X-My-Mail-Test:` header. A mail not seen in
+  delivery), found by its `X-My-Mail-Test:` header. If the mail sits in
+  postfix's `maildrop` queue (macOS's on-demand `com.apple.postfix.master`
+  `-e 60` missing a wakeup, or `pickup` waiting on its 60 s scan), the test
+  wakes it (`launchctl kickstart system/<POSTFIX_MASTER>` and
+  `postkick public pickup W`) before giving up, and `watch` does the same for
+  any mail sitting in `maildrop` for 15 s or more. A mail not seen in
   time that `[watch] MDA_LOG` names stored (a slow maildir listing) passes
   too, and the next test removes it. One that did not arrive is recorded with
   what postfix says of it then (`postqueue -j`: `postfix: deferred -- <reason>`).
@@ -612,7 +617,7 @@ fails is a WARNING, which the `jobs` row shows.
 | `fetch log` | the mailbox host | since the last watch: a getmail `Delivery error` naming no message, a refetch loop (a message failing again, or delivered twice; one deferred and delivered on getmail's next run is ok); WARN: an account retrieving more than `FETCH_MAX_BATCH` in one run, a `Retrieval error` or `Filter error` in `GETMAIL_ERR`, the MDA's error lines in `MDA_LOG` (procmail's own; dovecot-lda's `: Error:`, `: Fatal:`, `: Panic:` -- none from a delivery whose session logged its mail stored), new `DELIVER_LOG` lines but the `deferred:` ones (mail that stays put off is the `postfix` row's) |
 | `duplicates` | the mailbox host | among the files new since the last watch (by the arrival time their name starts with: `deliver` dates a file back), more than `DUP_MAX` copies of one mail (its ID: `My-Mail-ID`, else the `Message-ID`'s hash, else of its date, sender, subject and body -- MAILBOX) in one folder |
 | `maildir` | the mailbox host | procmail's `msg.*` files in a folder's root, where no client shows them; `MAIL_SPOOL` not empty |
-| `postfix` | the mailbox host | a `[postfix]` key differs from `postconf -h`, or the virtual file from `LOCAL_DOMAINS`; `postfix check` fails; mail in the deferred queue longer than `DEFER_WARN` (held or active mail is counted apart) |
+| `postfix` | the mailbox host | a `[postfix]` key differs from `postconf -h`, or the virtual file from `LOCAL_DOMAINS`; `postfix check` fails; mail in the deferred or maildrop queue longer than `DEFER_WARN` (held or active mail is counted apart) |
 | `local` | the mailbox host | the last `--test-mail` failed, or no successful test is within 2 x `TEST_INTERVAL` and the scheduled test is not waiting in my-load |
 | `dovecot` | the mailbox host | FAIL on a refused TLS greeting, login, `SELECT INBOX` (`EXAMINE` for a read-only account) or flag STORE, and on no reply within 5 s. WARN on new error lines in dovecot's own logs, and when mailbox access cannot be checked, the served certificate ends within 14 days, the effective config differs from `[dovecot]`, or the password file differs from the record. See DOVECOT for the check and its accounts. |
 | `dns` | the mailbox host | an account's server (from getmail's rc files) does not resolve |
@@ -1694,6 +1699,18 @@ GPL-3.0 -- see `LICENSE`.
 
 What outside sources taught, one entry per source, newest first. A source can change: each entry is what
 it said when it was read.
+
+### 2026-12-30 03:05  #FROM:macOS com.apple.postfix.master.plist, master(8), postkick(1), pickup(8) (observed on hub)
+
+- Apple's SIP-protected `/System/Library/LaunchDaemons/com.apple.postfix.master.plist`
+  runs `/usr/libexec/postfix/master -e 60` on `QueueDirectories: [/var/spool/postfix/maildrop]`:
+  `master` exits 60 s after startup, while stock `master.cf` sets `pickup`'s fallback scan
+  wakeup to 60 s. Under load, `master` can exit with a newly dropped file still in `maildrop`,
+  leaving launchd's `QueueDirectories` idle until another write or explicit wakeup.
+- `postqueue -f` flushes `deferred` via `qmgr` and fails when `master` is stopped; it does not
+  wake `maildrop`. `launchctl kickstart system/com.apple.postfix.master` starts a stopped `master`
+  (harmless no-op if already running), and `postkick public pickup W` wakes a running `pickup`
+  immediately over `/var/spool/postfix/public/pickup`.
 
 ### 2026-12-26 10:10  #FROM:doveadm 2.3.21.1 (observed on hub: a scratch maildir, and the dovecot-uidlist of a folder in use)
 

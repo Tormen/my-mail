@@ -2096,11 +2096,14 @@ def watchers_piece(answer: str, watched: list[str], now: int, first: str = "") -
 @dataclass(frozen=True)
 class Deferred:
     """postqueue -j, read: the deferred queue's count, its oldest arrival and
-    that mail's reasons; the mail in the other queues (active, hold, ...) counted apart."""
+    that mail's reasons; mail sitting in maildrop counted apart with its oldest
+    arrival; the mail in the other queues (active, hold, ...) counted apart."""
     n: int = 0
     oldest: int = 0
     reason: str = ""
     other: int = 0
+    maildrop: int = 0
+    maildrop_oldest: int = 0
 
 
 @dataclass(frozen=True)
@@ -2131,10 +2134,60 @@ def deferred_mail(c: Config) -> Deferred:
     mails = queued_mails(c)
     # the others are active, incoming or hold: being delivered, or held on purpose
     deferred = [m for m in mails if m.queue == "deferred"]
+    maildrop = [m for m in mails if m.queue == "maildrop"]
+    md_oldest = min((m.arrived for m in maildrop), default=0)
+    other = len(mails) - len(deferred) - len(maildrop)
     if not deferred:
-        return Deferred(other=len(mails))
+        return Deferred(other=other, maildrop=len(maildrop), maildrop_oldest=md_oldest)
     oldest = min(deferred, key=lambda m: m.arrived)
-    return Deferred(len(deferred), oldest.arrived, oldest.reason, len(mails) - len(deferred))
+    return Deferred(len(deferred), oldest.arrived, oldest.reason, other, len(maildrop), md_oldest)
+
+
+MAILDROP_KICK_AFTER: Final = 10   # s: a local test mail still in maildrop this long triggers a wakeup
+MAILDROP_KICK_EVERY: Final = 15   # s: retry the wakeup if master was shutting down at the first kick
+MAILDROP_STUCK: Final = 15        # s: a mail in maildrop this long was missed by macOS launchd / pickup
+
+
+def wake_maildrop(c: Config, out: Out) -> bool:
+    """Wake postfix when mail sits in maildrop: on macOS com.apple.postfix.master
+    runs `master -e 60` on QueueDirectories and can exit with a mail still in
+    maildrop, or pickup can miss a trigger and wait its 60 s scan past master's
+    exit. `launchctl kickstart` starts master if stopped (no-op if running), and
+    `postkick public pickup W` wakes a running pickup immediately.
+    -> True if at least one wakeup command ran and exited 0."""
+    cmds: list[list[str]] = []
+    lc, master = c.get("warn", "LAUNCHCTL"), c.get("watch", "POSTFIX_MASTER")
+    if lc and master and shutil.which(lc):
+        cmds.append([lc, "kickstart", f"system/{master}"])
+    pk = f"{c.get('mailhost', 'POSTFIX_BIN_DIR')}/postkick"
+    if shutil.which(pk):
+        cmds.append([pk, "public", "pickup", "W"])
+    woke = False
+    for cmd in cmds:
+        out.dbg(" ".join(cmd))
+        try:
+            r = subprocess.run(cmd, capture_output=True, check=False, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            woke = True
+    return woke
+
+
+def wake_stuck_maildrop(c: Config, out: Out) -> int:
+    """Mailbox-host watch housekeeping: wake postfix when any mail has been
+    sitting in maildrop for at least MAILDROP_STUCK seconds (real warnings from
+    local_send, cron, or a user's sendmail -- not just --test-mail).
+    -> count of stalled maildrop messages woken (0 when none or wakeup failed)."""
+    now = int(time.time())
+    stuck = [m for m in queued_mails(c) if m.queue == "maildrop" and now - m.arrived >= MAILDROP_STUCK]
+    if not stuck:
+        return 0
+    if not wake_maildrop(c, out):
+        return 0
+    oldest = min(stuck, key=lambda m: m.arrived)
+    out.msg(f"watch: woke postfix for {len(stuck)} mail(s) sitting in maildrop (oldest {now - oldest.arrived} s)")
+    return len(stuck)
 
 
 def postfix_piece(c: Config) -> Piece:
@@ -2580,7 +2633,7 @@ def handler_piece(answer: str) -> Piece:
 
 def postfix_row(x: Look) -> Piece:
     """The settings --install-mailhost made, `postfix check`, and mail deferred
-    longer than DEFER_WARN (postqueue -j)."""
+    or stuck in maildrop longer than DEFER_WARN (postqueue -j)."""
     p = postfix_piece(x.c)
     if p.level != "ok":
         return p
@@ -2588,13 +2641,20 @@ def postfix_row(x: Look) -> Piece:
     if root_answer(pf, "check") is None:
         return Piece("postfix", "FAIL", f"`{pf} check` fails -- see the mail log")
     d = deferred_mail(x.c)
-    if d.n and x.now - d.oldest > x.c.seconds("watch", "DEFER_WARN"):
-        return Piece("postfix", "FAIL", f"{d.n} deferred, oldest {age(x.now - d.oldest)}: {d.reason[:160]}")
+    warn_after = x.c.seconds("watch", "DEFER_WARN")
+    faults: list[str] = []
+    if d.n and x.now - d.oldest > warn_after:
+        faults.append(f"{d.n} deferred, oldest {age(x.now - d.oldest)}: {d.reason[:160]}")
+    if d.maildrop and x.now - d.maildrop_oldest > warn_after:
+        faults.append(f"{d.maildrop} stuck in maildrop, oldest {age(x.now - d.maildrop_oldest)}")
+    if faults:
+        return Piece("postfix", "FAIL", "; ".join(faults))
     return Piece("postfix", "ok", p.text + queue_said(d, x.now))
 
 
 def queue_said(d: Deferred, now: int) -> str:
     return ((f"; {d.n} deferred, oldest {age(now - d.oldest)}" if d.n else "")
+            + (f"; {d.maildrop} in maildrop, oldest {age(now - d.maildrop_oldest)}" if d.maildrop else "")
             + (f"; {d.other} in the other queues (active, hold, ...)" if d.other else ""))
 
 
@@ -2602,11 +2662,12 @@ BOUNCED: Final = re.compile(r"\bstatus=bounced\b")
 
 
 def relay_postfix_row(x: Look) -> Piece:
-    """The relay's postfix: mail deferred longer than DEFER_WARN (postqueue
-    -j), and mail bounced since the last watch run (`JOURNALCTL -u postfix
-    --since @<its time>`; none yet: one WATCH_INTERVAL back) -- accept exits 0
-    once postfix has it, so only this sees a mail that never arrives. The
-    bounces alone are an EVENT: the next run cannot see them again."""
+    """The relay's postfix: mail deferred or stuck in maildrop longer than
+    DEFER_WARN (postqueue -j), and mail bounced since the last watch run
+    (`JOURNALCTL -u postfix --since @<its time>`; none yet: one WATCH_INTERVAL
+    back) -- accept exits 0 once postfix has it, so only this sees a mail that
+    never arrives. The bounces alone are an EVENT: the next run cannot see them
+    again."""
     d = deferred_mail(x.c)
     since = x.last or x.now - x.c.seconds("watch", "WATCH_INTERVAL")
     jc = x.c.get("watch", "JOURNALCTL")
@@ -2614,16 +2675,20 @@ def relay_postfix_row(x: Look) -> Piece:
     if log is None:
         return Piece("relay-postfix", "FAIL", f"`{jc} -u postfix` fails -- the bounces cannot be read")
     bounced = [ln for ln in log.splitlines() if BOUNCED.search(ln)]
-    late = bool(d.n) and x.now - d.oldest > x.c.seconds("watch", "DEFER_WARN")
+    warn_after = x.c.seconds("watch", "DEFER_WARN")
+    late = bool(d.n) and x.now - d.oldest > warn_after
+    late_md = bool(d.maildrop) and x.now - d.maildrop_oldest > warn_after
     faults: list[str] = []
     if late:
         faults.append(f"{d.n} deferred, oldest {age(x.now - d.oldest)}: {d.reason[:160]}")
+    if late_md:
+        faults.append(f"{d.maildrop} stuck in maildrop, oldest {age(x.now - d.maildrop_oldest)}")
     if bounced:
         to = [m.group(1) for ln in bounced if (m := re.search(r"\bto=<([^>]*)>", ln))]
         faults.append(f"{len(bounced)} bounced since {clock(since, x.now)}: {', '.join(to[:3])}"
                       + (", ..." if len(to) > 3 else ""))
     if faults:
-        return Piece("relay-postfix", "FAIL", "; ".join(faults), event=not late)
+        return Piece("relay-postfix", "FAIL", "; ".join(faults), event=not (late or late_md))
     return Piece("relay-postfix", "ok", f"nothing deferred past {x.c.get('watch', 'DEFER_WARN')}, "
                                         f"no bounce since {clock(since, x.now)}{queue_said(d, x.now)}")
 
@@ -4459,6 +4524,7 @@ def cmd_watch(c: Config, out: Out) -> int:
                          f"`{SCRIPT_NAME} status` shows the pieces as you", 2)
     if is_mailbox_host(c):
         trash_getmail_leftovers(c, out)
+        wake_stuck_maildrop(c, out)
     try:
         st = watch_load(path)
         x, verdicts = look_at(c, out, st, {k: dict(r.mem) for k, r in st.rows.items()})
@@ -4651,10 +4717,27 @@ def cmd_test_mail_local(c: Config, out: Out, wait: int = 60) -> int:
     # after the send: its mail may make the maildir
     folders = [p for _, p in folders_of(md)]
     found = None
+    woke = False
+    step = min(1.0, max(0.1, wait / 4))
+    kick_after = min(float(MAILDROP_KICK_AFTER), wait / 4)
+    kick_every = min(float(MAILDROP_KICK_EVERY), max(step, wait / 2))
+    next_kick = start + kick_after
     while r.returncode == 0 and found is None and time.time() - start < wait:
+        if not folders:
+            folders = [p for _, p in folders_of(md)]
         found = test_mails([f / s for f in folders for s in ("new", "cur")], start).get(token.encode())
         if found is None:
-            time.sleep(1)
+            now = time.time()
+            if now >= next_kick:
+                if any(m.queue == "maildrop" for m in queued_mails(c)):
+                    if wake_maildrop(c, out):
+                        woke = True
+                next_kick = now + kick_every
+            time.sleep(step)
+    if r.returncode == 0 and found is None:
+        if not folders:
+            folders = [p for _, p in folders_of(md)]
+        found = test_mails([f / s for f in folders for s in ("new", "cur")], start).get(token.encode())
     # late = its test gave up on it; a younger one may be a concurrent test's, still waited for. A day back
     # every cur/ changed, so: the folder its own arrived in, where test mails arrive -- else every new/
     dirs = ([found.parent.parent / "new", found.parent.parent / "cur"] if found is not None
@@ -4663,23 +4746,24 @@ def cmd_test_mail_local(c: Config, out: Out, wait: int = 60) -> int:
     for p in late:
         p.unlink(missing_ok=True)
     gone = f", {len(late)} earlier test mail(s) arrived late, removed" if late else ""
+    woke_note = ", after waking postfix maildrop" if woke else ""
     if found is not None:
         found.unlink(missing_ok=True)
         why = write_test_state(c, "ok")
-        print(f" >>> local test mail delivered to {md} in {int(time.time() - start)} s, removed{gone} [rc 0]"
+        print(f" >>> local test mail delivered to {md} in {int(time.time() - start)} s, removed{gone}{woke_note} [rc 0]"
               + (f" -- {why}" if why else ""))
         return 0
     if r.returncode == 0 and mda_stored(c, token):
         # delivered, only not seen: the next test removes it as one that arrived late
         why = write_test_state(c, "ok")
         print(f" >>> local test mail delivered -- {user_path(c, 'watch', 'MDA_LOG')} names it stored -- but not "
-              f"seen in {md} within {wait} s (a slow listing); the next test removes it{gone} [rc 0]"
+              f"seen in {md} within {wait} s (a slow listing); the next test removes it{gone}{woke_note} [rc 0]"
               + (f" -- {why}" if why else ""))
         return 0
     if late:
         print(f" >>> {len(late)} earlier test mail(s) arrived late in {md}, removed")
     return fail_local_test(c, out, f"sendmail rc {r.returncode}" if r.returncode else
-                           f"not in {md} after {wait} s; {postfix_says(c, frm, start, sent)}")
+                           f"not in {md} after {wait} s{woke_note}; {postfix_says(c, frm, start, sent)}")
 
 
 def postfix_says(c: Config, frm: str, start: float, sent: float) -> str:
@@ -17704,6 +17788,115 @@ def local_deferred(w: World, check: Checks) -> None:
     pq.unlink()
 
 
+def t_local_maildrop(w: World, check: Checks) -> None:
+    """2026-12-30 02:06 and 02:52, hub: macOS com.apple.postfix.master (master -e 60
+    + QueueDirectories) missed a wakeup and left --test-mail sitting in maildrop
+    past 60 s ('postfix: maildrop -- no reason given'). Waking master (launchctl
+    kickstart) and pickup (postkick public pickup W) delivers it before giving up;
+    watch wakes any mail stuck in maildrop >= MAILDROP_STUCK, and postfix_row FAILs
+    if one stays past DEFER_WARN."""
+    host = hostname_short()
+    t = w.t
+    w.add_conf(f"[warn]\nLOCAL_MAILBOX_HOSTS = {host}\nFLOOD_LIMITS =\n    * 0\n")
+    sbin = t / "sbin"
+    sbin.mkdir(exist_ok=True)
+    # localmail holds the mail in held/ (simulating maildrop) when stall exists; deliver.sh moves held/ to md/new/
+    w.script("localmail", f'if [ -e "{t}/stall" ]; then mkdir -p "{t}/held"; cat > "{t}/held/$(date +%s).$$"; exit 0; fi\n'
+                          f'mkdir -p "{t}/md/new"; cat > "{t}/md/new/$(date +%s).$$"\n')
+    deliver = (f'mkdir -p "{t}/md/new"; for f in "{t}"/held/*; do [ -e "$f" ] || break; '
+               f'mv "$f" "{t}/md/new/$(basename "$f")"; done\n')
+    pq = sbin / "postqueue"
+    pq.write_text(f'#!/bin/sh\nfor f in "{t}"/held/*; do [ -e "$f" ] || break\n'
+                  f'  ts=$(basename "$f" | cut -d. -f1)\n'
+                  f'  printf \'{{"queue_name":"maildrop","arrival_time":%s,"sender":"warn-mail@site.test",'
+                  f'"recipients":[{{"address":"warn-mail@site.test"}}]}}\\n\' "$ts"\n'
+                  f'done\n')
+    pq.chmod(0o755)
+    pk = sbin / "postkick"
+    pk.write_text(f'#!/bin/sh\necho "postkick $*" >> "{t}/pf.log"\n'
+                  f'if [ -e "{t}/wake_postkick" ]; then {deliver}fi\n')
+    pk.chmod(0o755)
+    w.script("launchctl", f'case $1 in\n'
+                          f'  print) printf "\\tstate = running\\n\\truns = 1\\n" ;;\n'
+                          f'  kickstart) echo "launchctl $*" >> "{t}/pf.log"\n'
+                          f'    if [ -e "{t}/wake_kickstart" ]; then {deliver}fi ;;\n'
+                          f'  *) echo "launchctl $*" >> "{t}/pf.log" ;;\n'
+                          f'esac\n')
+    def run_4s() -> subprocess.CompletedProcess[bytes]:
+        return own_process("return m.cmd_test_mail_local(m.load_config(sys.argv[1]), m.Out(), wait=4)", str(w.conf))
+
+    # 1. Normal fast delivery: never wakes postfix
+    r = run_4s()
+    check(f"local-maildrop: normal fast delivery does not call kickstart or postkick [rc {r.returncode}, {w.read('pf.log')!r}]",
+          r.returncode == 0 and b"after waking" not in r.stdout and not w.read("pf.log"))
+    # 2. Stalled in maildrop -> launchctl kickstart wakes stopped master -> delivered and removed
+    (t / "stall").touch()
+    (t / "wake_kickstart").touch()
+    r = run_4s()
+    (t / "wake_kickstart").unlink()
+    pf = w.read("pf.log")
+    check(f"local-maildrop: stalled in maildrop -- launchctl kickstart wakes master, mail delivered [rc {r.returncode}, {r.stdout!r}, {pf!r}]",
+          r.returncode == 0 and b"local test mail delivered" in r.stdout
+          and b"after waking postfix maildrop" in r.stdout
+          and "launchctl kickstart system/com.apple.postfix.master" in pf
+          and "postkick public pickup W" in pf
+          and w.read("local-test").split()[1:2] == ["ok"] and not w.files("md/new"))
+    # 3. Master still running (kickstart no-op) -> postkick public pickup W wakes pickup -> delivered
+    (t / "pf.log").write_text("")
+    (t / "wake_postkick").touch()
+    r = run_4s()
+    (t / "wake_postkick").unlink()
+    check(f"local-maildrop: master running (kickstart no-op) -- postkick wakes pickup, mail delivered [rc {r.returncode}, {r.stdout!r}]",
+          r.returncode == 0 and b"after waking postfix maildrop" in r.stdout
+          and "postkick public pickup W" in w.read("pf.log")
+          and w.read("local-test").split()[1:2] == ["ok"] and not w.files("md/new"))
+    # 4. Still stuck even after waking -> fails cleanly, recording both the wakeup attempt and postfix: maildrop
+    (t / "pf.log").write_text("")
+    r = run_4s()
+    rec = w.read("local-test").strip()
+    check(f"local-maildrop: still stuck after waking -- FAILs naming wakeup and maildrop [{rec}]",
+          r.returncode != 0 and " FAILED not in " in rec
+          and rec.endswith("after 4 s, after waking postfix maildrop; postfix: maildrop -- no reason given"))
+    for p in w.files("held"):
+        p.unlink()
+    (t / "stall").unlink()
+    # 5. watch housekeeping: fresh maildrop (< MAILDROP_STUCK) untouched; stalled maildrop (>= MAILDROP_STUCK) woken
+    now = int(time.time())
+    c = load_config(str(w.conf))
+    (t / "held" / f"{now - 2}.1").write_text("fresh\n")
+    (t / "pf.log").write_text("")
+    n_fresh = wake_stuck_maildrop(c, Out(quiet=True))
+    check(f"local-maildrop: watch leaves a 2 s maildrop file alone [n={n_fresh}, {w.read('pf.log')!r}]",
+          n_fresh == 0 and not w.read("pf.log"))
+    for p in w.files("held"):
+        p.unlink()
+    (t / "held" / f"{now - 30}.2").write_text("stuck\n")
+    (t / "pf.log").write_text("")
+    n_stuck = wake_stuck_maildrop(c, Out(quiet=True))
+    pf = w.read("pf.log")
+    check(f"local-maildrop: watch wakes postfix for a 30 s maildrop file [n={n_stuck}, {pf!r}]",
+          n_stuck == 1 and "launchctl kickstart system/com.apple.postfix.master" in pf
+          and "postkick public pickup W" in pf)
+    for p in w.files("held"):
+        p.unlink()
+    # 6. postfix_row: maildrop < DEFER_WARN is shown as maildrop (ok); > DEFER_WARN is FAIL
+    shutil.rmtree(sbin)
+    conf = mailhost_world(w)
+    install_mailhost(conf(), Install(Out(quiet=True), True, []))
+    (t / "pfrun").touch()
+    pq.write_text(f'#!/bin/sh\ncat "{t}/pq"\n')
+    (t / "pq").write_text('{"queue_name": "maildrop", "arrival_time": %d, "recipients": [{"address": "a@b.test"}]}\n'
+                          % (now - 300))
+    p = postfix_row(Look(conf(), Out(quiet=True), now, 0, {}))
+    check(f"local-maildrop: postfix row shows maildrop < DEFER_WARN explicitly [{p.level} {p.text}]",
+          p.level == "ok" and "1 in maildrop, oldest 5m" in p.text)
+    (t / "pq").write_text('{"queue_name": "maildrop", "arrival_time": %d, "recipients": [{"address": "a@b.test"}]}\n'
+                          % (now - 7200))
+    p = postfix_row(Look(conf(), Out(quiet=True), now, 0, {}))
+    check(f"local-maildrop: postfix row FAILs when mail sits in maildrop past DEFER_WARN [{p.level} {p.text}]",
+          p.level == "FAIL" and p.text == "1 stuck in maildrop, oldest 2h0m")
+
+
 def t_deliver_test_state(w: World, check: Checks) -> None:
     mail = (b"From: a@x.test\nTo: me@site.test\nSubject: my-mail local test\nX-My-Mail-Test: tok1\n"
             b"Message-ID: <t1@x.test>\n\nbody\n")
@@ -30366,7 +30559,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
 
 
 TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "warn_prio", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
-                "probe", "test_mail", "local", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
+                "probe", "test_mail", "local", "local_maildrop", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
