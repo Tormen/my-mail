@@ -7532,7 +7532,7 @@ def convert_tree(out: Out, source: str, target: str, sb: Box, copied: Callable[[
 
 
 MOVED_NOTE: Final = ",my-mail-moved"  # in a moved store's old copy: where it went, then what filed its removal
-REMOVAL_TASK_TIMEOUT: Final = 120     # s
+SITE_COMMAND_TIMEOUT: Final = 120     # s
 
 
 def at_or_below(p: Path, top: Path) -> bool:
@@ -7596,23 +7596,25 @@ def copy_store(out: Out, src: Path, dst: Path, files: dict[str, os.stat_result],
         shutil.copystat(src / rel, dst / rel)
 
 
-def file_removal(c: Config, text: str) -> tuple[str, str]:
-    """[move] REMOVAL_TASK run with TEXT as its last argument -> (its last
-    stdout line with the rc, "") when it filed the task, else ("", why not)."""
+def site_command(c: Config, section: str, key: str, args: Sequence[str]) -> tuple[str, str]:
+    """The site's command [SECTION] KEY, quoted as in a shell, run with ARGS
+    appended -> (its last stdout line with the rc, "") when it exits 0, else
+    ("", why not) -- an empty KEY included."""
+    what = f"[{section}] {key}"
     try:
-        cmd = shlex.split(c.get("move", "REMOVAL_TASK"))
+        cmd = shlex.split(c.get(section, key))
     except ValueError as e:
-        return "", f"[move] REMOVAL_TASK: {e}"
+        return "", f"{what}: {e}"
     if not cmd:
-        return "", "[move] REMOVAL_TASK is empty"
+        return "", f"{what} is empty"
     try:
-        r = subprocess.run([*cmd, text], stdin=subprocess.DEVNULL, capture_output=True, timeout=REMOVAL_TASK_TIMEOUT,
+        r = subprocess.run([*cmd, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=SITE_COMMAND_TIMEOUT,
                            check=False)
     except (OSError, subprocess.SubprocessError) as e:
-        return "", f"[move] REMOVAL_TASK {cmd[0]} did not run: {type(e).__name__}: {e}"
+        return "", f"{what} {cmd[0]} did not run: {type(e).__name__}: {e}"
     said = (r.stderr if r.returncode else r.stdout).decode(errors="replace").strip().splitlines() or ["(said nothing)"]
     if r.returncode:
-        return "", f"[move] REMOVAL_TASK {cmd[0]} [rc {r.returncode}]: {said[-1][:300]}"
+        return "", f"{what} {cmd[0]} [rc {r.returncode}]: {said[-1][:300]}"
     return f"{said[-1]} [rc 0]", ""
 
 
@@ -7629,9 +7631,10 @@ def old_copy_removal(c: Config, out: Out, old: Path, target: Path) -> int:
     size = sum({(st.st_dev, st.st_ino): st.st_size for st in files.values() if not stat.S_ISDIR(st.st_mode)}.values())
     what = f"{num(sum(not stat.S_ISDIR(st.st_mode) for st in files.values()))} files, {human(size)}"
     trash = f"trash {shlex.quote(str(old))}"
-    filed, why = file_removal(c, f"{trash} -- on {hostname_short()}, as {c.user}, once mail reads right in {target}: "
-                                 f"the old copy of a mail store ({what}), kept by {SCRIPT_NAME} mailbox move on {today()}; "
-                                 "until then it only takes that space")
+    filed, why = site_command(c, "move", "REMOVAL_TASK", [
+        f"{trash} -- on {hostname_short()}, as {c.user}, once mail reads right in {target}: "
+        f"the old copy of a mail store ({what}), kept by {SCRIPT_NAME} mailbox move on {today()}; "
+        "until then it only takes that space"])
     if filed:
         write_atomic(note, f"{lines[0]}\n{filed}\n".encode(), 0o600)
         out.say(f"old copy: {tilde(old)} ({what}) -- its removal is filed: {filed}")
