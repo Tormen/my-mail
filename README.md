@@ -1249,7 +1249,9 @@ but the record and the gitlink, the record with no change not committed
 origin -- nothing of its own ahead, whatever the origin's commits change --
 it fast-forwards and says so, as my-rollout does before it writes into
 global: a fast-forward loses nothing. At a terminal the echo is off from the start, so a
-password typed before the prompt never shows. The
+password typed before the prompt never shows. Ctrl+W takes a note and asks
+again. Esc takes your words to send the question back and cancels the
+credential change. See `[questions] NOTE_COMMAND` for where your words go. The
 password itself is refused when it is empty, not UTF-8, holds a control
 character or a line break (U+0085, U+2028, U+2029 too), or starts or ends
 with a space.
@@ -1522,7 +1524,8 @@ back, at which command, host and user, then the question, an empty line and
 your words, each picture in them as `[image N]` -- the Nth `--file <path>` after
 the text. Exit 0: sent, its last stdout line shown; any other exit, or none
 within 120 s: a warning with its last stderr line and the kept file. One
-implementation: my-ai (`my-ai send <project> --type question --by you`).
+implementation: my-ai (`my-ai send <project> --by you --type misc --why-misc
+"a note written in my-mail"`).
 
 ## zsh completion
 

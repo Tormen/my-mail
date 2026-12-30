@@ -650,7 +650,8 @@ SIEVE_TEST = /opt/homebrew/bin/sieve-test
 
 [questions]
 # where my-mail asks for a key, [w]rite takes a note and asks again, [b]ack
-# sends the question back with your words and ends it as [Q] cancel does.
+# sends the question back with your words and ends it as [Q] cancel does; at
+# a hidden prompt (password set) the keys are Ctrl+W and Esc.
 # The words are kept as a file (0600) in NOTES
 NOTES = {{data}}/{{user}}/my-mail/notes
 # ... and handed to this command (README, CONTRACTS): one that brings them to
@@ -12675,48 +12676,60 @@ def echo_off(fd: int) -> Generator[None, None, None]:
         termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
-def ask_secret(prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
+def ask_secret(c: Config, out: Out, prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
     """One hidden line at the terminal through my_term.secret, never echoed
     and never recorded. Any leading lines of PROMPT before its last newline are
     printed first (my_term.secret takes one printable prompt line), and
-    typed-ahead input is dropped before reading."""
+    typed-ahead input is dropped before reading. At a terminal Ctrl+W takes a
+    note and asks again. Esc takes words to send the question back and
+    raises Err 364 once the words are kept, or asks again without words."""
     import my_term
     src = sys.stdin if stdin is None else stdin
     if stdout is not None:
-        out = stdout
+        shown = stdout
     elif src.isatty():
-        out = sys.stdout if sys.stdout.isatty() else sys.stderr
+        shown = sys.stdout if sys.stdout.isatty() else sys.stderr
     else:
-        out = sys.stdout
-    if src.isatty():
-        my_term.drop_pending(src.fileno())
+        shown = sys.stdout
     head, sep, tail = prompt.rpartition("\n")
-    if sep:
-        out.write(head + "\n")
-        out.flush()
-    try:
-        return my_term.secret(tail, src, out)
-    except EOFError:
-        return ""
+    asked = prompt.strip().removesuffix(":")
+    notes = notes_folder(c, out) if src.isatty() else ""
+    write = my_term.Write("your note", notes, info=asked) if notes else None
+    while True:
+        if src.isatty():
+            my_term.drop_pending(src.fileno())
+        if sep:
+            shown.write(head + "\n")
+            shown.flush()
+        try:
+            got = my_term.secret(tail, src, shown, write=write)
+        except EOFError:
+            return ""
+        if isinstance(got, str):
+            return got
+        if got is not None:
+            hand_over(c, out, asked, False, got.text, got.images)
+        elif send_words(c, out, asked, True, src, shown):
+            raise Err("364", "password set cancelled -- credential unchanged")
 
 
-def typed_twice(prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
+def typed_twice(c: Config, out: Out, prompt: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
     """Read and confirm a password at the terminal through my_term.secret."""
-    a = ask_secret(prompt, stdin, stdout)
-    b = ask_secret("again: ", stdin, stdout)
+    a = ask_secret(c, out, prompt, stdin, stdout)
+    b = ask_secret(c, out, "again: ", stdin, stdout)
     if a != b:
         raise Err("135", "password set: the two did not match -- nothing written")
     return checked_password(a.encode("utf-8"))
 
 
-def read_password(prompt: str) -> str:
+def read_password(c: Config, out: Out, prompt: str) -> str:
     """Read a password twice at the terminal or one line from stdin."""
     if not sys.stdin.isatty():
         line = sys.stdin.buffer.readline()
         if sys.stdin.buffer.read(1):
             raise Err("134", "password set: more than one line on stdin -- exactly one, the password; nothing written")
         return checked_password(line)
-    return typed_twice(prompt)
+    return typed_twice(c, out, prompt)
 
 
 # dovecot's PBKDF2 scheme, made with hashlib (Python 3.13 has no crypt, and
@@ -12772,7 +12785,7 @@ def hash_verifies(doveadm: str, hashed: str, password: str) -> bool:
                      f"{last}; nothing written")
 
 
-def new_hash(label: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
+def new_hash(c: Config, out: Out, label: str, stdin: TextIO | None = None, stdout: TextIO | None = None) -> str:
     """An existing dovecot hash for LABEL -- one line: at the terminal typed
     once through my_term.secret (echo off: what it is copied from is no
     business of the screen), else exactly one line from stdin. Not '{SCHEME}...'
@@ -12780,7 +12793,7 @@ def new_hash(label: str, stdin: TextIO | None = None, stdout: TextIO | None = No
     shown."""
     src = sys.stdin if stdin is None else stdin
     if src.isatty():
-        v = ask_secret(f"the existing hash of {label}: ", stdin, stdout)
+        v = ask_secret(c, out, f"the existing hash of {label}: ", stdin, stdout)
     else:
         raw = sys.stdin.buffer.readline()
         if sys.stdin.buffer.read(1):
@@ -12797,7 +12810,7 @@ def new_hash(label: str, stdin: TextIO | None = None, stdout: TextIO | None = No
 PASSWORD_SET_ARGS: Final = "<ACCOUNT> [--hash] [--change]"
 
 
-def password_set(c: Config, out: Out, name: str, ask: Callable[[str], str] = read_password,
+def password_set(c: Config, out: Out, name: str, ask: Callable[[Config, Out, str], str] = read_password,
                  *, as_hash: bool = False, change: bool = False) -> int:
     """Store the credential the account uses and publish the record and copies.
 
@@ -12826,7 +12839,7 @@ def password_set(c: Config, out: Out, name: str, ask: Callable[[str], str] = rea
     change_cmd = f"{SCRIPT_NAME} password set {name} --change"
     doveadm = c.get("mailhost", "DOVEADM_BIN")
     if as_hash:
-        value = new_hash(f"{name} ({acc.login})")
+        value = new_hash(c, out, f"{name} ({acc.login})")
         if current and value != hashed:
             raise Err("304", f"password set: [account:{name}] has a different Dovecot credential -- nothing written. "
                              f"To replace it, use {change_cmd} --hash")
@@ -12843,7 +12856,7 @@ def password_set(c: Config, out: Out, name: str, ask: Callable[[str], str] = rea
             verify = " (checked against its hash)" if current and hashed else ""
             prompt = (f"[account:{name}] for the {purpose}\n"
                       f"{mode} IMAP password of {acc.login} on {host}{verify}: ")
-        typed = ask(prompt)
+        typed = ask(c, out, prompt)
         verified_hash = bool(hashed) and (hash_verifies(doveadm, hashed, typed) if current
                                           else pbkdf2_verifies(hashed, typed))
         if current:
@@ -15942,38 +15955,53 @@ class Human:
     edit: Callable[[Path], None]
 
 
-def send_words(c: Config, out: Out, question: str, back: bool, stdin: TextIO | None, stdout: TextIO | None) -> bool:
-    """Your words at QUESTION, written in my_term's editor: kept as a file in
-    [questions] NOTES, then handed to NOTE_COMMAND with their pictures -- not
-    sent: a warning names the file and why. BACK: they send the question back,
-    else they are a note. False when there are none: thrown away, empty,
-    Ctrl-C (it ends the editor, not the run), or NOTES cannot be made."""
-    import my_term
-    notes = Path(c.get("questions", "NOTES"))
+def notes_folder(c: Config, out: Out) -> str:
+    """[questions] NOTES, made 0700 when missing; '' after a warning when it
+    cannot be made."""
+    notes = c.get("questions", "NOTES")
     try:
-        notes.mkdir(mode=0o700, parents=True, exist_ok=True)
+        Path(notes).mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as e:
         out.warn(f"no place for your words: [questions] NOTES {notes}: {e.strerror or e}")
+        return ""
+    return notes
+
+
+def hand_over(c: Config, out: Out, question: str, back: bool, words: str, images: Sequence[str]) -> None:
+    """Your WORDS at QUESTION, kept as a file in [questions] NOTES (there by
+    now), then handed to NOTE_COMMAND with their IMAGES -- not sent: a warning
+    names the file and why. BACK: they send the question back, else they are a
+    note."""
+    text = (f"{'sent back' if back else 'a note'}, at a question of `{shlex.join([SCRIPT_NAME, *sys.argv[1:]])}` on "
+            f"{hostname_short()}, as {c.user}:\n{question}\n\n{words}\n")
+    ns = time.time_ns()
+    kept = Path(c.get("questions", "NOTES")) / (
+        f"{time.strftime('%Y-%m-%d_%H%M%S', time.localtime(ns // 10**9))}.{ns % 10**9:09d}.txt")
+    write_atomic(kept, text.encode(), 0o600)
+    sent, why = site_command(c, "questions", "NOTE_COMMAND", [text, *(a for i in images for a in ("--file", i))])
+    if why:
+        out.warn(f"your words are kept in {kept}, NOT sent: {why}")
+    else:
+        out.msg(f"your words are sent: {sent} -- kept in {kept}")
+
+
+def send_words(c: Config, out: Out, question: str, back: bool, stdin: TextIO | None, stdout: TextIO | None) -> bool:
+    """Your words at QUESTION, written in my_term's editor and handed over
+    (hand_over; BACK as there). False when there are none: thrown away, empty,
+    Ctrl-C (it ends the editor, not the run), or NOTES cannot be made."""
+    import my_term
+    notes, asked = notes_folder(c, out), question.strip()
+    if not notes:
         return False
-    asked = question.strip()
     try:
-        said = my_term.edit("your words sending it back" if back else "your note", str(notes), info=asked,
+        said = my_term.edit("your words sending it back" if back else "your note", notes, info=asked,
                             stdin=stdin, stdout=stdout)
     except KeyboardInterrupt:
         said = None
     if said is None or not said.text.strip():
         out.say("nothing written -- nothing sent")
         return False
-    text = (f"{'sent back' if back else 'a note'}, at a question of `{shlex.join([SCRIPT_NAME, *sys.argv[1:]])}` on "
-            f"{hostname_short()}, as {c.user}:\n{asked}\n\n{said.text}\n")
-    ns = time.time_ns()
-    kept = notes / f"{time.strftime('%Y-%m-%d_%H%M%S', time.localtime(ns // 10**9))}.{ns % 10**9:09d}.txt"
-    write_atomic(kept, text.encode(), 0o600)
-    sent, why = site_command(c, "questions", "NOTE_COMMAND", [text, *(a for i in said.images for a in ("--file", i))])
-    if why:
-        out.warn(f"your words are kept in {kept}, NOT sent: {why}")
-    else:
-        out.msg(f"your words are sent: {sent} -- kept in {kept}")
+    hand_over(c, out, asked, back, said.text, said.images)
     return True
 
 
@@ -25082,7 +25110,7 @@ def t_password_refused(w: World, check: Checks) -> None:
 def on_pty(work: Callable[[int], object], answers: list[tuple[bytes, bytes]],
            ahead: bytes = b"") -> tuple[object, bytes]:
     """WORK run against a terminal (a pty's slave) while a typist answers each
-    prompt with its line -- only once the echo is off, that is once
+    prompt with its keys -- only once the echo is off, that is once
     ask_secret's drop_pending and my_term.secret's key_mode are in place.
     AHEAD, if given, is written before WORK starts (testing drop_pending).
     Every tcsetattr on the terminal is slowed down (a loaded host), so typing
@@ -25153,37 +25181,41 @@ def t_password_tty(w: World, check: Checks) -> None:
     import termios
     pw = SENTINEL.encode()
     echo: list[int] = []
+    c, out = wconf(w), CapOut()
+    keys = " [Ctrl+W] write [⎋] back: ".encode()
 
     def once(fd: int) -> str:
         with pty_streams(fd) as (sin, sout):
-            got = ask_secret("new password for MAIN: ", sin, sout)
+            got = ask_secret(c, out, "new password for MAIN: ", sin, sout)
         echo.append(termios.tcgetattr(fd)[3] & termios.ECHO)
         return got
-    got, seen = on_pty(once, [(b"new password for MAIN: ", b"\x1b_Gi=0;OK\x1b\\" + pw + b"\n")],
+    got, seen = on_pty(once, [(b"new password for MAIN" + keys, b"\x1b_Gi=0;OK\x1b\\" + pw + b"\n")],
                        ahead=b"stale-typed-ahead\n")
     check(f"password at a terminal (my_term.secret): prompt shown, typed-ahead and terminal reply dropped, password read [{got!r} {seen.replace(pw, b'<PW>')!r}]",
-          got == SENTINEL and b"new password for MAIN: " in seen)
+          got == SENTINEL and b"new password for MAIN" + keys in seen)
     check("password at a terminal: never echoed", pw not in seen)
     check("password at a terminal: the echo on again after", bool(echo) and bool(echo[0]))
 
     def multiline(fd: int) -> str:
         with pty_streams(fd) as (sin, sout):
-            return ask_secret("[account:hub] for the Dovecot login\nnew IMAP password of user on imap: ", sin, sout)
-    got, seen = on_pty(multiline, [(b"new IMAP password of user on imap: ", pw + b"\n")])
+            return ask_secret(c, out, "[account:hub] for the Dovecot login\nnew IMAP password of user on imap: ",
+                              sin, sout)
+    got, seen = on_pty(multiline, [(b"new IMAP password of user on imap" + keys, pw + b"\n")])
     check(f"password at a terminal: multi-line prompt prints header line before my_term.secret [{got!r} {seen.replace(pw, b'<PW>')!r}]",
           got == SENTINEL and b"[account:hub] for the Dovecot login" in seen
-          and b"new IMAP password of user on imap: " in seen and pw not in seen)
+          and b"new IMAP password of user on imap" + keys in seen and pw not in seen)
 
     def twice(fd: int, prompt: str) -> str:
         with pty_streams(fd) as (sin, sout):
-            return typed_twice(prompt, sin, sout)
+            return typed_twice(c, out, prompt, sin, sout)
     got, seen = on_pty(lambda fd: twice(fd, "new password for MAIN (alice@mbox.test): "),
-                       [(b"new password for MAIN (alice@mbox.test): ", pw + b"\n"), (b"again: ", pw + b"\n")])
+                       [(b"new password for MAIN (alice@mbox.test)" + keys, pw + b"\n"),
+                        (b"again" + keys, pw + b"\n")])
     check(f"password set at a terminal: asked twice, the same both times -- it, never echoed "
           f"[{type(got).__name__} {seen.replace(pw, b'<PW>')!r}]",
-          got == SENTINEL and b"again: " in seen and pw not in seen)
+          got == SENTINEL and b"again" + keys in seen and pw not in seen)
     got, seen = on_pty(lambda fd: twice(fd, "new password for MAIN: "),
-                       [(b"new password for MAIN: ", pw + b"\n"), (b"again: ", pw + b"x\n")])
+                       [(b"new password for MAIN" + keys, pw + b"\n"), (b"again" + keys, pw + b"x\n")])
     check(f"password set at a terminal: the two differ -- ERROR 135, nothing returned [{type(got).__name__}]",
           isinstance(got, Err) and got.code == "135" and pw not in seen)
 
@@ -25191,10 +25223,79 @@ def t_password_tty(w: World, check: Checks) -> None:
 
     def read_h(fd: int) -> str:
         with pty_streams(fd) as (sin, sout):
-            return new_hash("hub (user)", sin, sout)
-    got, seen = on_pty(read_h, [(b"the existing hash of hub (user): ", sample_hash.encode() + b"\n")])
+            return new_hash(c, out, "hub (user)", sin, sout)
+    got, seen = on_pty(read_h, [(b"the existing hash of hub (user)" + keys, sample_hash.encode() + b"\n")])
     check(f"password --hash at a terminal (my_term.secret): prompt shown, hash read, never echoed [{type(got).__name__}]",
-          got == sample_hash and b"the existing hash of hub (user): " in seen and sample_hash.encode() not in seen)
+          got == sample_hash and b"the existing hash of hub (user)" + keys in seen and sample_hash.encode() not in seen)
+
+
+def t_password_words_tty(w: World, check: Checks) -> None:
+    # 2026-12-22, the user: "We ALWAYS need a w and b as well" -- the hidden prompts offered neither
+    w.script("note-add", f'printf "<%s>\\n" "$@" >> "{w.t}/noted"\necho "item 7 queued"\n')
+    w.add_conf(f"[questions]\nNOTE_COMMAND = {w.t}/note-add")
+    c, out, pw = wconf(w), CapOut(), SENTINEL.encode()
+    keys, noted = " [Ctrl+W] write [⎋] back: ".encode(), w.t / "noted"
+    prompt, again = b"new IMAP password of user on imap" + keys, b"again" + keys
+
+    def ask(fd: int) -> str:
+        with pty_streams(fd) as (sin, sout), echo_off(fd):   # as cmd_password holds it
+            return typed_twice(c, out, "[account:hub] for the Dovecot login\nnew IMAP password of user on imap: ",
+                               sin, sout)
+
+    def handed() -> str:
+        got = noted.read_text() if noted.is_file() else ""
+        noted.unlink(missing_ok=True)
+        return got
+    got, seen = on_pty(ask, [(prompt, b"half" + pw + b"\x17"), (b"your note", b"which one?\x13"),
+                             (prompt, pw + b"\n"), (again, pw + b"\n")])
+    said = handed()
+    check(f"password at a terminal: Ctrl+W hands the note over with what was asked, then the password is asked again "
+          f"from its first line and read whole [{type(got).__name__}] {said!r} {out.lines}",
+          got == SENTINEL and said.startswith("<a note, at a question of `my-mail ")
+          and said.endswith("[account:hub] for the Dovecot login\nnew IMAP password of user on imap\n\nwhich one?\n>\n")
+          and seen.count(b"[account:hub] for the Dovecot login") >= 2)
+    kept = [f.read_text() for f in (w.t / "notes").glob("*")]
+    check(f"...what was typed of the password before Ctrl+W is on no screen, in no note, in no file [{len(kept)} kept]",
+          len(kept) == 1 and pw not in seen and b"half" not in seen
+          and not any(SENTINEL in x or "half" in x for x in (said, *kept, *out.lines)))
+    got, seen = on_pty(ask, [(prompt, pw + b"\n"), (again, b"\x1b"), (b"your words sending it back", b"not me\x13")])
+    said = handed()
+    check(f"password at a terminal: Esc at 'again' sends it back with the words -- ERROR 364, no password returned "
+          f"[{got if isinstance(got, Err) else type(got).__name__}] {said!r}",
+          isinstance(got, Err) and got.code == "364" and "credential unchanged" in got.text
+          and said.startswith("<sent back, at a question of ") and said.endswith("\nagain\n\nnot me\n>\n")
+          and pw not in seen and SENTINEL not in said)
+    out.lines.clear()
+    got, seen = on_pty(ask, [(prompt, b"\x1b"), (b"your words sending it back", b"\x03"),
+                             (prompt, b"wb\n"), (again, b"wb\n")])
+    check(f"password at a terminal: Esc and no words -- nothing handed over, asked again; 'wb' is a "
+          f"password [{type(got).__name__}] {out.lines}",
+          got == "wb" and not noted.exists() and "nothing written -- nothing sent" in out.lines)
+    warned: list[str] = []
+
+    class NoteOut(CapOut):
+        @staticmethod
+        def warn(text: str) -> None:
+            warned.append(text)
+    out = NoteOut()
+    w.script("note-add", 'echo "unavailable" >&2\nexit 9\n')
+    got, seen = on_pty(ask, [(prompt, b"\x1b"), (b"your words sending it back", b"try later\x13")])
+    kept = [f for f in (w.t / "notes").iterdir() if f.read_text().endswith("\n\ntry later\n")]
+    check(f"password at a terminal: Esc cancels the credential change even if the note stays local "
+          f"[{type(got).__name__}, {len(kept)} kept] {warned}",
+          isinstance(got, Err) and got.code == "364" and "credential unchanged" in got.text
+          and len(kept) == 1 and any(str(kept[0]) in msg and "NOT sent" in msg and "[rc 9]" in msg for msg in warned))
+
+    warned.clear()
+    shut = w.t / "shut"
+    shut.touch()
+    w.add_conf(f"[questions]\nNOTES = {shut}/below")
+    c = wconf(w)
+    got, seen = on_pty(ask, [(b"on imap: ", pw + b"\n"), (b"again: ", pw + b"\n")])
+    check(f"password at a terminal, a NOTES that cannot be made: said, the keys not offered, the password still read "
+          f"[{type(got).__name__}] {warned}",
+          got == SENTINEL and b"Ctrl+W" not in seen and bool(warned)
+          and all(f"[questions] NOTES {shut}/below: Not a directory" in x for x in warned))
 
 
 def wconf(w: World) -> Config:
@@ -25398,7 +25499,7 @@ def t_password_asked_last(w: World, check: Checks) -> None:
     record = s / RECORD_IN
     asked: list[str] = []
 
-    def ask(label: str) -> str:
+    def ask(_c: Config, _out: Out, label: str) -> str:
         asked.append(label)
         return "pw"
 
@@ -26415,7 +26516,7 @@ def t_password_inbox_probe(w: World, check: Checks) -> None:
           and wrong.strip() not in r.stdout + r.stderr and hashed.encode() not in r.stdout + r.stderr)
     prompts: list[str] = []
 
-    def enter(prompt: str) -> str:
+    def enter(_c: Config, _out: Out, prompt: str) -> str:
         prompts.append(prompt)
         return SENTINEL
 
@@ -30762,7 +30863,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "find_attachment", "find_in", "find_doveadm", "find_archive", "find_cli", "find_interrupt", "find_bounce", "find_8bit", "index_bad_mail",
                 "show", "index_resolve", "save", "accounts_parse", "accounts_record", "password_cli", "password_copy",
                 "password_set", "password_leak", "password_staged", "password_detached", "password_refused",
-                "password_tty", "password_copies", "status_accounts", "password_unnamed", "accounts_empty_secrets",
+                "password_tty", "password_words_tty", "password_copies", "status_accounts", "password_unnamed", "accounts_empty_secrets",
                 "password_interrupted", "password_caught_up", "password_echo_off", "password_retry", "password_asked_last", "password_guards", "password_first",
                 "password_as_user", "mailbox_put", "mailbox_put_big", "mailbox_put_refused", "mailbox_seen_rm", "mailbox_seen_expunged", "mailbox_change_bounded", "mailbox_seen_nested", "macros", "find_folder_exact",
                 "find_interactive", "find_remote",
