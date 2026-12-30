@@ -446,8 +446,11 @@ and why, for a server not reached. One script per server: `SCRIPT`, else
 the active one; `-V` names the others, which are never touched.
 
 push and pull ask with my-term's keys: push `[y]es [d]iff [e]dit
-[Q] cancel`, pull `[y]es [d]iff [Q] cancel`; [d]iff is vimdiff, [Q] in
-an [e]dit ends the push too. A pull with no record yet just saves.
+[w]rite [b]ack [Q] cancel`, pull the same without [e]dit; [d]iff is vimdiff,
+[Q] in an [e]dit ends the push too. [w]rite, here and at `dns`'s question,
+takes a note and asks again; [b]ack sends the question back with your words
+and ends it as [Q] does (`[questions]`: where they go). A pull with no
+record yet just saves.
 Without a terminal both show the difference and change nothing (exit 1);
 --force acts without asking. One rule protects the server: push never
 replaces a server script you have not seen -- it must be the one last
@@ -460,7 +463,7 @@ it active and reads it back: `[OK, read back: same sum]`, else an error.
     $ my-mail sieve push mailbox.org
     mailbox.org: the record differs from the server's 'kp' [+4 -1 lines]
     mailbox.org: push the record to the server's 'kp'?
-    [y]es [d]iff [e]dit [Q] cancel: y
+    [y]es [d]iff [e]dit [w]rite [b]ack [Q] cancel: y
      >>> CHECKSCRIPT kp (2 188 bytes) on imap.mailbox.org:4190 [OK]
      >>> PUTSCRIPT kp, SETACTIVE kp
     mailbox.org: kp uploaded and active [OK, read back: same sum]
@@ -1399,7 +1402,7 @@ account, for another program (sh/my-mobileconfig):
 ## Config
 
 INI, one section per role (`[warn]`, `[relay]`, `[send]`, `[watch]`, `[mailhost]`, `[triage]`,
-`[find]`, `[locate]`, `[move]`, `[sieve]`, `[sieve:<SERVER>]`, `[macros]`, `[dovecot]`, `[accounts]`, `[account:<name>]`); `my-mail --create-config` prints it with a comment per
+`[find]`, `[locate]`, `[move]`, `[sieve]`, `[sieve:<SERVER>]`, `[questions]`, `[macros]`, `[dovecot]`, `[accounts]`, `[account:<name>]`); `my-mail --create-config` prints it with a comment per
 key. Found as `$MY_MAIL_CONFIG`, `--config FILE`, else
 `$CONFIG_SEARCH_DIR/my-mail.conf` (or the bare `my-mail`) -- the global file
 first, then the machine's, a key in the local one wins -- else
@@ -1508,6 +1511,18 @@ new place to check first, and the copy's size. Exit 0: filed, its last
 stdout line shown and kept as the answer; any other exit, or none within
 120 s: not filed, its last stderr line in the warning. One implementation:
 my-ai (`my-ai w add <project> --wait you ...`).
+
+### Your words at a question: `[questions] NOTE_COMMAND`
+
+A command and its first arguments, quoted as in a shell. Empty (the
+default): your words stay a file in `[questions] NOTES`, and a warning names
+it. It runs as the user who was asked, nothing on stdin, the text appended as
+one argument: a first line saying whether it is a note or a question sent
+back, at which command, host and user, then the question, an empty line and
+your words, each picture in them as `[image N]` -- the Nth `--file <path>` after
+the text. Exit 0: sent, its last stdout line shown; any other exit, or none
+within 120 s: a warning with its last stderr line and the kept file. One
+implementation: my-ai (`my-ai send <project> --type question --by you`).
 
 ## zsh completion
 
