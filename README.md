@@ -446,11 +446,11 @@ and why, for a server not reached. One script per server: `SCRIPT`, else
 the active one; `-V` names the others, which are never touched.
 
 push and pull ask with my-term's keys: push `[y]es [d]iff [e]dit
-[w]rite [b]ack [Q] cancel`, pull the same without [e]dit; [d]iff is vimdiff,
-[Q] in an [e]dit ends the push too. [w]rite, here and at `dns`'s question,
-takes a note and asks again; [b]ack sends the question back with your words
-and ends it as [Q] does (`[questions]`: where they go). A pull with no
-record yet just saves.
+[w]rite send [b]ack [Q] cancel`, pull the same without [e]dit; [d]iff is
+vimdiff, [Q] in an [e]dit ends the push too. [w]rite, here and at `dns`'s
+question, takes a note and asks again; send [b]ack returns the question with
+your words and ends it as [Q] does (`[questions]`: where they go). A pull
+with no record yet just saves.
 Without a terminal both show the difference and change nothing (exit 1);
 --force acts without asking. One rule protects the server: push never
 replaces a server script you have not seen -- it must be the one last
@@ -463,7 +463,7 @@ it active and reads it back: `[OK, read back: same sum]`, else an error.
     $ my-mail sieve push mailbox.org
     mailbox.org: the record differs from the server's 'kp' [+4 -1 lines]
     mailbox.org: push the record to the server's 'kp'?
-    [y]es [d]iff [e]dit [w]rite [b]ack [Q] cancel: y
+    [y]es [d]iff [e]dit [w]rite send [b]ack [Q] cancel: y
      >>> CHECKSCRIPT kp (2 188 bytes) on imap.mailbox.org:4190 [OK]
      >>> PUTSCRIPT kp, SETACTIVE kp
     mailbox.org: kp uploaded and active [OK, read back: same sum]

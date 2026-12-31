@@ -649,9 +649,9 @@ SIEVE_TEST = /opt/homebrew/bin/sieve-test
 #   FILE     = ~/sieve/hub.sieve
 
 [questions]
-# where my-mail asks for a key, [w]rite takes a note and asks again, [b]ack
-# sends the question back with your words and ends it as [Q] cancel does; at
-# a hidden prompt (password set) the keys are Ctrl+W and Esc.
+# where my-mail asks for a key, [w]rite takes a note and asks again,
+# send [b]ack returns the question with your words and ends it as [Q] cancel
+# does; at a hidden prompt (password set) the keys are Ctrl+W and Esc.
 # The words are kept as a file (0600) in NOTES
 NOTES = {{data}}/{{user}}/my-mail/notes
 # ... and handed to this command (README, CONTRACTS): one that brings them to
@@ -16205,7 +16205,7 @@ def sieve_edit(c: Config, out: Out, srv: SieveServer, tls: TlsFor, human: Human)
     """$EDITOR on SRV's record (from an empty one when there is none, from
     the edit a failed check left when there is one); saved and committed only
     when SRV's own check passes -- else the edit stays in the stage, asked
-    [e]dit (again), [w]rite, [b]ack or [Q] cancel. 0 saved or nothing changed, 1 not saved (Q)."""
+    [e]dit (again), [w]rite, send [b]ack or [Q] cancel. 0 saved or nothing changed, 1 not saved (Q)."""
     global _stop
     if not human.tty:
         raise Err("240", f"sieve edit {srv.name}: needs a terminal -- your $EDITOR runs there")
@@ -16283,8 +16283,8 @@ def sieve_upload(c: Config, out: Out, srv: SieveServer, tls: TlsFor, now: Script
 
 
 def sieve_push(c: Config, out: Out, srv: SieveServer, tls: TlsFor, human: Human, force: bool) -> int:
-    """The record -> SRV, asked first ([y]es [d]iff [e]dit [w]rite [b]ack
-    [Q] cancel; an edit's [Q] ends it too; no terminal: the diff shown, nothing pushed).
+    """The record -> SRV, asked first ([y]es [d]iff [e]dit [w]rite
+    send [b]ack [Q] cancel; an edit's [Q] ends it too; no terminal: the diff shown, nothing pushed).
     Never over a server script you have not seen -- the one last pulled or
     pushed, or shown by [d]iff in this run (#75): --force included. 0
     pushed or nothing to push, 1 not."""
@@ -16363,8 +16363,8 @@ def sieve_push(c: Config, out: Out, srv: SieveServer, tls: TlsFor, human: Human,
 
 def sieve_pull(c: Config, out: Out, srv: SieveServer, tls: TlsFor, human: Human, force: bool) -> int:
     """SRV's script -> the record, saved and committed; asked first when a
-    record differs ([y]es [d]iff [w]rite [b]ack [Q] cancel; no terminal: the
-    diff shown, nothing saved). 0 saved or nothing to pull, 1 not saved."""
+    record differs ([y]es [d]iff [w]rite send [b]ack [Q] cancel; no
+    terminal: the diff shown, nothing saved). 0 saved or nothing to pull, 1 not saved."""
     global _stop
     _stop = "nothing saved"
     now = script_of(c, srv, tls)
@@ -20498,13 +20498,15 @@ def at_tty(w: World, typed: str) -> subprocess.CompletedProcess[bytes]:
 def t_dns_return(w: World, check: Checks) -> None:
     if sys.platform != "darwin":
         return
+    import my_term
     dns_world(w)
     good(w)
     (w.t / "z" / "later").touch()
     r = at_tty(w, "")
     o = r.stdout.decode(errors="replace")
     check("dns at a terminal: waits for Return, checks again, done -- rc 0",
-          r.returncode == 0 and "[↩] check again [w]rite [b]ack [Q] cancel: " in o and "all 5 in place" in o)
+          r.returncode == 0 and "all 5 in place" in o
+          and key_line((my_term.KEY_RETURN, "w", "b", "Q"), {my_term.KEY_RETURN: "check again"}) in o)
     check("dns at a terminal: the completion it installs lands in the test's home, never the real one",
           (w.t / "home" / ".zsh" / "completions" / "_my-mail").is_file())
 
@@ -27935,6 +27937,15 @@ class CapOut(Out):
             self.lines.append(f" ~~~ {text}")
 
 
+def key_line(keys: Sequence[str], labels: Mapping[str, str] | None = None) -> str:
+    """The line my_term's Prompt draws for KEYS: how a key is drawn is
+    my_term's to say, which keys a question offers is the test's."""
+    import my_term
+    drawn = io.StringIO()
+    my_term.Prompt(keys, labels, stdout=drawn).draw()
+    return drawn.getvalue()
+
+
 def scripted(answers: list[str], edits: list[bytes] | None = None, tty: bool = True,
              diffs: list[bytes] | None = None) -> tuple[Human, list[str]]:
     """A Human that answers ANSWERS in turn -- one not offered refused, as
@@ -28227,10 +28238,11 @@ def t_sieve_push_keys(w: World, check: Checks) -> None:
     check(f"push at a terminal: both keys read from the given stream, the globals untouched "
           f"[{typed.tell()} of 4 chars read]",
           typed.tell() == 4 and sys.stdin is real_in and sys.stdout is real_out)
+    line = key_line(("y", "d", "e", "w", "b", "Q"), {"d": "diff"})
     o = shown.getvalue()
     check(f"push at a terminal after 'u' (old [u]se) and 'C' (old cancel): [Q] cancel offered, no [C], "
           f"nothing pushed at the end of input [rc {rc}] {o!r} {out.lines}",
-          rc == 1 and "mbox: push the record to the server's 'kp'?\n[y]es [d]iff [e]dit [w]rite [b]ack [Q] cancel: " in o
+          rc == 1 and f"mbox: push the record to the server's 'kp'?\n{line}" in o
           and "[C]" not in o
           and "mbox: not pushed" in out.lines and fake.scripts["kp"] == SIEVE_KP
           and not any(x.startswith("PUTSCRIPT") for x in fake.log))
@@ -28260,6 +28272,10 @@ def t_question_words(w: World, check: Checks) -> None:
         @staticmethod
         def warn(text: str) -> None:
             warned.append(text)
+    # 2026-12-31, the user, of '[w]rite [b]ack [s]kip': "sounds like go back to last question" -- it is send [b]ack
+    for name, text in (("sieve's help", SIEVE_HELP), ("the default config", DEFAULT_CONFIG)):
+        check(f"{name}: the key b is named, always as send [b]ack [{text.count('[b]ack')} times]",
+              text.count("[b]ack") == text.count("send [b]ack") > 0)
     asked = "mbox: push the record to the server's 'kp'?"
     shot = w.t / "shot.png"
     shot.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -28286,18 +28302,18 @@ def t_question_words(w: World, check: Checks) -> None:
               and f"<{files[0].read_text()}>\n" in got)
         rc, o, lines = push(c, srv, f"b\nthe wrong server\n{shot}\n")
         got = noted.read_text() if noted.is_file() else ""
-        check(f"[b]ack at the push question: the words and the picture handed over, not asked again, not pushed "
+        check(f"send [b]ack at the push question: the words and the picture handed over, not asked again, not pushed "
               f"[rc {rc}, asked {o.count(asked)}] {got!r} {lines}",
               rc == 1 and o.count(asked) == 1 and "<sent back, at a question of " in got
               and got.endswith(f"the wrong server\n[image 1]\n>\n<--file>\n<{shot}>\n") and "mbox: not pushed" in lines)
         rc, o, lines = push(c, srv, "b\n \n")
-        check(f"[b]ack with no words: nothing handed over, asked again [asked {o.count(asked)}] {lines}",
+        check(f"send [b]ack with no words: nothing handed over, asked again [asked {o.count(asked)}] {lines}",
               not noted.exists() and o.count(asked) == 2 and "nothing written -- nothing sent" in lines and not warned)
         (w.t / "mute").touch()
         rc, o, lines = push(c, srv, "b\nstop\n")
         said = "".join(warned)
         kept = [f for f in notes.glob("*") if str(f) in said]
-        check(f"[b]ack, NOTE_COMMAND failing: a warning with its rc, its words and the file that keeps yours; sent back "
+        check(f"send [b]ack, NOTE_COMMAND failing: a warning with its rc, its words and the file that keeps yours; sent back "
               f"all the same [rc {rc}] {warned}",
               rc == 1 and "NOT sent: [questions] NOTE_COMMAND " in said and "[rc 9]: nobody listens" in said
               and len(kept) == 1 and kept[0].read_text().endswith("\n\nstop\n") and o.count(asked) == 1)
@@ -28312,7 +28328,7 @@ def t_question_words(w: World, check: Checks) -> None:
 
 def t_question_words_tty(w: World, check: Checks) -> None:
     fake = FakeSieve({"kp": SIEVE_KP}, "kp")
-    asked, prompt = b"mbox: push the record to the server's 'kp'?", b"[w]rite [b]ack [Q] cancel: "
+    asked, prompt = b"mbox: push the record to the server's 'kp'?", key_line(("w", "b", "Q")).encode()
     try:
         c, srv = note_world(w, fake)
         out, stub = CapOut(), scripted([])[0]
@@ -31329,12 +31345,12 @@ SIEVE_HELP: Final = """\
   sieve edit [<SERVER>]   $EDITOR on the record; saved and committed only
                       when the server's check passes (CHECKSCRIPT; sievec for a FILE)
   sieve push [<SERVER>]   record -> server; asks ([y]es [d]iff [e]dit
-                      [w]rite [b]ack [Q] cancel); --force without asking,
+                      [w]rite send [b]ack [Q] cancel); --force without asking,
                       never over a server script not seen
   sieve pull [<SERVER>]   server -> record, committed; asks ([y]es [d]iff
-                      [w]rite [b]ack [Q] cancel); --force without asking
-                      [w]rite: a note, then asked again; [b]ack: sent back with
-                      your words, then as [Q] ([questions] NOTE_COMMAND)
+                      [w]rite send [b]ack [Q] cancel); --force without asking
+                      [w]rite: a note, then asked again; send [b]ack: returned
+                      with your words, then as [Q] ([questions] NOTE_COMMAND)
                       <SERVER> omitted: [sieve] DEFAULT_SERVER
                       on another host: the same command there, through ssh -t
 """
