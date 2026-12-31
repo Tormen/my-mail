@@ -701,8 +701,10 @@ nothing leaves the host.
   config as `SIEVEC` -- its `addflag`s added; a mail the script discards
   is copied nowhere and counted as such. Each copy is dated when its
   provider received it (the `Received:` line below getmail's, as `deliver`
-  dates late mail), else by the source's date: an old getmail copy's file
-  time is often a later fetch's, not its own. Maildir copies go into `cur/`
+  dates late mail), else by its newest `Received:` line -- without one, its
+  `Date:` -- where the source's date is later, else by the source's date: a
+  file time is often a later fetch's or an import's, not the mail's own.
+  Maildir copies go into `cur/`
   with their `:2,<flags>` and that date as mtime -- dovecot's received date,
   the one a mail client shows; mbox copies carry
   `Status:`/`X-Status:` and the date in the `From_` line; an mbox target is
@@ -748,7 +750,7 @@ nothing leaves the host.
   `.OUTGOING` and to the one live folder dovecot marks `\Sent` -- none, or
   more than one, is refused. The same ID in two sources is copied once, from
   the first source given. Each copy is stamped (`My-Mail-ID`, `My-Mail-Sum`),
-  its flags and received date kept, as `merge` dates them; a copy in the live
+  its flags kept, dated as `merge` dates it; a copy in the live
   maildir is marked read besides, whatever the source says, so that old mail
   never shows among the new -- the archive's copy stays unread where the source
   is. Spam an earlier server marked goes to the folder your Sieve script gives
@@ -949,7 +951,7 @@ nothing leaves the host.
   only reads: the old mail stores below each PATH, in the order given (none:
   `LOCAL_USER`'s home) -- maildir, mbox (Thunderbird's tree too), MH, Apple
   Mail's `.emlx` -- each with its format, its mail count, the days its
-  provider received them (`merge`'s date; where the `Date:` headers differ
+  provider received them (else the source's own dates; where the `Date:` headers differ
   from that by more than a day, their range too), and, for the archive and
   for the live maildir each, how many are already there (by ID, anywhere in
   it, `.Trash` too) and how many are missing; a mail held twice in a source

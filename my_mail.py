@@ -5482,9 +5482,38 @@ def provider_time(head: bytes, hosts: set[str]) -> float | None:
     for i, line in enumerate(lines[:-1]):
         words = line.lower().split()
         if len(words) > 1 and words[0] == "from" and words[1] in hosts:
-            t = email.utils.parsedate_tz(lines[i + 1].rpartition(";")[2].strip())
-            return float(email.utils.mktime_tz(t)) if t else None
+            return header_time(lines[i + 1].rpartition(";")[2])
     return None
+
+
+def header_time(value: str) -> float | None:
+    """The moment a header's date names, UTC where it names no zone; None: no
+    date in it, one no calendar has (32 Nov), or none after 1970."""
+    try:
+        at = email.utils.parsedate_to_datetime(value.strip())
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=datetime.timezone.utc)
+        t = at.timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return t if t > 0 else None
+
+
+def received_time(head: bytes, hosts: set[str], stored: float) -> float:
+    """The received date a copy of an old mail gets, its source holding it
+    since STORED: provider_time, else the date of its newest Received line --
+    or, with none, of its Date: -- where STORED is later. An import dates
+    every mail by its own day; no mail is stored before it was received, so a
+    header later than STORED is wrong, and STORED stands."""
+    t = provider_time(head, hosts)
+    if t is not None:
+        return t
+    msg = email.message_from_bytes(header_of(head))
+    line = msg.get("Received")
+    at = header_time(str(line).rpartition(";")[2]) if line is not None else None
+    if at is None:
+        at = header_time(str(msg.get("Date", "")))
+    return stored if at is None else min(at, stored)
 
 
 @dataclass(frozen=True)
@@ -6305,9 +6334,8 @@ def merge(c: Config, out: Out, sources: list[str], target: str, go: bool, by_id:
     FILE script stores it in, with the flags it adds, and none of a mail it
     keeps nowhere; any other mailbox gets all of them. A '.Name' folder made
     is subscribed, as put does. The plain run counts; GO copies, flags kept,
-    each copy dated when its provider received it (the Received line below
-    getmail's, as deliver keeps it: a getmail copy's own date may be its
-    fetch's) or else by the source's date, each copy one -V line, every mail
+    each copy dated by received_time (a getmail copy's own date may be its
+    fetch's, an imported one's the import's), each copy one -V line, every mail
     in the configured ARCHIVE noted in deliver's index. Sources are never
     touched; only one read whole is offered for trash. COPIED runs after
     each copy, before its index line (the tests' interrupt)."""
@@ -6429,11 +6457,12 @@ def merge(c: Config, out: Out, sources: list[str], target: str, go: bool, by_id:
                             filed = ([] if same else sort(f.raw(k))) if sort else [Filed(first, "")]
                             dests = [dest(x.folder) for x in filed] if sort else [first]
                             if go and not same and dests:
-                                st, t = f.state(k), provider_time(head, hosts)
+                                st = f.state(k)
+                                at = received_time(head, hosts, st.date)
                                 for d, x in zip(dests, filed):
                                     make(d)
-                                    look[d].put(f, k, mid, MailState("".join(sorted(set(st.flags + x.flags))),
-                                                                     st.date if t is None else t, st.new))
+                                    look[d].put(f, k, mid, MailState("".join(sorted(set(st.flags + x.flags))), at,
+                                                                     st.new))
                                 out.det(f"copied {mid} -> {', '.join(dests)}")
                         except FileNotFoundError:
                             continue  # gone meanwhile: a mail moved new/ -> cur/ is met again by its new name
@@ -7206,12 +7235,10 @@ RESTORE_SEEN_SHIFT: Final = 3 # (1-based source index) << 3 once seen in a sourc
 @dataclass(frozen=True)
 class Restore:
     """One mail a restore copies: its source FOLDER and KEY, its ID, the
-    provider receive time (None: keep source date), the archive folder it
-    goes to (None: already there), and the live folders."""
+    archive folder it goes to (None: already there), and the live folders."""
     folder: Folder
     key: str
     mid: str
-    received: float | None
     archive: str | None
     live: tuple[Filed, ...]
 
@@ -7224,7 +7251,7 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     [sieve] DEFAULT_SERVER's FILE script stores it in (discarded: the
     archive only); a Sent folder's into .OUTGOING and the live \\Sent
     folder. The same ID once, the first source winning. Each copy stamped,
-    dated when its provider received it (else by the source); the source's
+    dated by received_time, with the source's
     flags kept, and a live copy marked read whatever the source says: old
     mail never shows among the new; the plain run counts, GO streams copies in LOCATE_BATCH batches without
     retaining headers in memory (one compact int->bitmask ID table keeps
@@ -7329,14 +7356,14 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
                             discarded += not to_l
                             l_per.update(x.folder for x in to_l)
                         if go and (to_a or to_l):
-                            batch.append(Restore(f, k, mid, provider_time(head, hosts), to_a, tuple(to_l)))
+                            batch.append(Restore(f, k, mid, to_a, tuple(to_l)))
                             if len(batch) >= LOCATE_BATCH:
-                                restore_write(c, out, ab.path, md, batch, log, state, ready, a_done, l_done, copied)
+                                restore_write(c, out, ab.path, md, batch, hosts, log, state, ready, a_done, l_done, copied)
                                 batch.clear()
                     except FileNotFoundError:
                         continue  # gone meanwhile: a mail moved new/ -> cur/ is met again by its new name
                 if go and batch:
-                    restore_write(c, out, ab.path, md, batch, log, state, ready, a_done, l_done, copied)
+                    restore_write(c, out, ab.path, md, batch, hosts, log, state, ready, a_done, l_done, copied)
                     batch.clear()
             rest = left_out(b, read)
             if rest:
@@ -7371,7 +7398,7 @@ def restore_old_mail(c: Config, out: Out, sources: list[str], go: bool, copied: 
     return 0
 
 
-def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore], log: Path,
+def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore], hosts: set[str], log: Path,
                   state: dict[int, int], ready: set[str], a_done: Counter[str], l_done: Counter[str],
                   copied: Callable[[], None]) -> None:
     """One batch of copies (at most LOCATE_BATCH) under the archive's lock
@@ -7385,7 +7412,7 @@ def restore_write(c: Config, out: Out, arch: Path, md: Path, batch: list[Restore
                 raw, st = p.folder.raw(p.key), p.folder.state(p.key)
             except FileNotFoundError:
                 continue
-            date = st.date if p.received is None else p.received
+            date = received_time(raw, hosts, st.date)
             data = stamp(raw)
             if p.archive:
                 maildir_add(arch / p.archive, data, MailState(st.flags, date, st.new), p.mid)
@@ -30765,6 +30792,74 @@ def t_mailbox_restore_read(w: World, check: Checks) -> None:
           kept == {mail_id(mb_mail(k)): f for k, f in (("spam", ""), ("new", ""), ("cur", ""), ("com", "F"))})
 
 
+IMPORTED: Final = 1_481_700_000.0
+"""2016-12-14: the one file time an import gave every mail of an old store."""
+
+
+def imported_mails() -> dict[str, tuple[bytes, float, float]]:
+    """Each kind of mail in an imported store: its bytes, its file time there,
+    the date its copy gets."""
+    hop = "Received: from {0} by mx.example (Postfix) id {0};\n\t{1}\n"
+    two = hop.format("b", "Thu, 02 Nov 2006 10:01:00 +0100") + hop.format("a", "Thu, 02 Nov 2006 07:00:00 +0100")
+    was = b"Date: Thu, 02 Nov 2006 09:00:00 +0100"
+
+    def aged(mid: str, extra: str = "", date: bytes = was) -> bytes:
+        return re.sub(rb"(?m)^Date: .*$", lambda _: date, mb_mail(mid, extra=extra))
+    at = float(calendar.timegm((2006, 11, 2, 9, 1, 0)))
+    sent = float(calendar.timegm((2006, 11, 2, 8, 0, 0)))
+    return {"hops": (aged("hops", two), IMPORTED, at),
+            "date": (aged("date"), IMPORTED, sent),
+            "badhop": (aged("badhop", "Received: from a by b; Thu, 99 Foo 2006 99:99:99\n"), IMPORTED, sent),
+            "nodate": (aged("nodate", date=b"X-None: 1"), IMPORTED, IMPORTED),
+            "baddate": (aged("baddate", date=b"Date: Thu, 32 Nov 2006 45:00:00 +0100"), IMPORTED, IMPORTED),
+            "epoch": (aged("epoch", date=b"Date: Thu, 01 Jan 1970 00:00:00 +0000"), IMPORTED, IMPORTED),
+            "ahead": (aged("ahead", date=b"Date: Tue, 19 Jan 2038 03:14:07 +0000"), IMPORTED, IMPORTED),
+            "fetched": (aged("fetched", LOC_FETCHED), 1_710_000_000.0,
+                        float(calendar.timegm((2021, 1, 5, 8, 0, 0))))}
+
+
+def t_mailbox_import_dates(w: World, check: Checks) -> None:
+    """hub 2026-12-29: old stores whose files all carried their import's day (one store: 2016-12-14 on every
+    mail) were restored with that day as received date, years after the mails' own Received lines. A copy is
+    dated by its newest Received line, or without one by its Date:, never later than the source holds it --
+    restore's archive and live copies and merge's, into a maildir and into an mbox."""
+    t = w.t
+    md, arch = restore_world(w)
+    folder_made(md, "Sent")
+    kinds = imported_mails()
+    src, out = t / "old" / "in", t / "old" / "Sent"
+    for k, (data, stored, _) in kinds.items():
+        md_put(src, k, data, "S", int(stored))
+    md_put(out, "date2", kinds["date"][0].replace(b"date@", b"date2@"), "S", int(IMPORTED))
+    want_at = {mail_id(data): at for data, _, at in kinds.values()}
+
+    def dates(folder: Path) -> dict[str, float]:
+        return {mail_id(p.read_bytes()): p.stat().st_mtime for p in md_mails(folder)}
+
+    def wrong(have: dict[str, float]) -> list[str]:
+        return [f"{k}: {have.get(mail_id(d))}, not {at}" for k, (d, _, at) in kinds.items() if have.get(mail_id(d)) != at]
+    r = w.run("mailbox", "merge", "--restore", str(src), str(out), "go")
+    live = {k: v for k, v in dates(md).items() if k in want_at}
+    check(f"merge --restore go, an imported store: archive and live copies dated by the newest Received line, else "
+          f"the Date:, never later than the source [rc {r.returncode}; archive {wrong(dates(arch / '.INCOMING'))}; "
+          f"live {wrong(live)}]",
+          r.returncode == 0 and dates(arch / ".INCOMING") == want_at == live)
+    sent = (list(dates(arch / ".OUTGOING").values()), list(dates(md / ".Sent").values()))
+    check(f"merge --restore go, an imported Sent folder: both copies dated by the Date: [{sent}]",
+          sent == ([kinds["date"][2]], [kinds["date"][2]]))
+    r = w.run("mailbox", "merge", str(src), f"{t}/copy/", "go")
+    check(f"merge into a maildir dates its copies the same [rc {r.returncode}; {wrong(dates(t / 'copy'))}]",
+          r.returncode == 0 and dates(t / "copy") == want_at)
+    r = w.run("mailbox", "merge", str(src), str(t / "copy.mbox"), "go")
+    box = MboxFolder("copy", t / "copy.mbox")
+    try:
+        in_mbox = {mail_id(box.raw(k)): box.state(k).date for k in box.keys()}
+    finally:
+        box.close()
+    check(f"merge into an mbox: that date in the From_ line [rc {r.returncode}; {wrong(in_mbox)}]",
+          r.returncode == 0 and in_mbox == want_at)
+
+
 def t_mailbox_restore_interrupt(w: World, check: Checks) -> None:
     """A restore stopped after its first archive copy, before that mail's live copy: the next run copies into
     the live maildir everything and into the archive the rest -- every mail once in each, the index neither."""
@@ -30992,7 +31087,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
                 "stamp_backfill", "mailbox_stamp_last", "mailbox_guid_kept", "stamp_stuck", "mailbox_locate",
                 "mailbox_locate_resume",
-         "mailbox_restore", "mailbox_restore_read", "mailbox_restore_interrupt", "mailbox_restore_change",
+         "mailbox_restore", "mailbox_restore_read", "mailbox_import_dates", "mailbox_restore_interrupt", "mailbox_restore_change",
                 "mailbox_restore_memory", "apple_mail",
                 "mailbox_move", "mailbox_move_refused", "mailbox_move_stopped"]
 
@@ -31117,7 +31212,9 @@ MAILBOX_HELP: Final = """\
                       in, its flags added (sieve-test asked), none of a
                       discarded one; flags kept, each copy dated when its
                       provider received it (the Received line below
-                      getmail's), else by the source's date; the plain run
+                      getmail's), else by its newest Received line -- without
+                      one, its Date: -- where the source's date is later (an
+                      import's), else by the source's date; the plain run
                       counts, 'go' (the last word) copies;
                       the sources are never touched
   mailbox merge --restore <SOURCE>... [go]
@@ -31131,8 +31228,8 @@ MAILBOX_HELP: Final = """\
                       Envoyés, an archive's .OUTGOING, and subfolders beneath
                       them, any case) into .OUTGOING and the one folder
                       of MAILDIR dovecot marks \\Sent; the same ID once,
-                      the first source winning; each copy stamped, flags and
-                      received date kept, every copy in MAILDIR marked read
+                      the first source winning; each copy stamped, its flags
+                      kept, dated as merge dates it, every copy in MAILDIR marked read
                       (the archive's stays as the source has it); the plain
                       run counts, 'go' copies, a run again finishes the work
   mailbox convert [-R] <SOURCE> <TARGET>
