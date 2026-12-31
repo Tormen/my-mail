@@ -71,8 +71,8 @@ from dataclasses import dataclass, field
 from email.message import Message
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import (TYPE_CHECKING, Callable, Final, Generator, Iterator, Literal, Mapping, NoReturn, Protocol, Sequence,
-                    TextIO, TypeAlias, TypedDict, TypeVar, cast)
+from typing import (TYPE_CHECKING, BinaryIO, Callable, Final, Generator, Iterator, Literal, Mapping, NoReturn, Protocol,
+                    Sequence, TextIO, TypeAlias, TypedDict, TypeVar, cast)
 from xml.parsers.expat import ExpatError
 
 import triage_rules as tr
@@ -4859,7 +4859,7 @@ def split_mail(raw: bytes) -> tuple[bytes, list[bytes], bytes]:
     from_line = b""
     if data.startswith(b"From "):
         from_line, _, data = data.partition(b"\n")
-    head, _, body = data.partition(b"\n\n")
+    head, _, body = (b"", b"", data[1:]) if data.startswith(b"\n") else data.partition(b"\n\n")  # no header at all
     return from_line, head.split(b"\n") if head else [], body
 
 
@@ -5759,6 +5759,7 @@ def as_mbox(raw: bytes, st: MailState) -> bytes:
     _, head, body = split_mail(raw)
     lines = without(head, ("Status", "X-Status"))
     lines += [f"{h}: {mm[h]}".encode() for h in ("Status", "X-Status") if mm[h]]
+    lines = lines or [b"X-Status: "]  # a mail with no header at all: starts_mail knows an entry by its first one
     return f"From {mm.get_from()}\n".encode() + b"\n".join(lines) + b"\n\n" + body
 
 
@@ -5876,8 +5877,49 @@ def crlf_separator_off(data: bytes) -> bytes:
     return data[:-2] if data.endswith(b"\r\n\r\n") else data
 
 
+MBOX_DATED: Final = re.compile(rb"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?[ \t](?=.*\b\d{1,2}:\d\d)(?=.*\b(?:19|20)\d\d\b)")
+"""The date of a From_ line, in any order its writer chose: a weekday, then a time and a year."""
+MBOX_FIELD: Final = re.compile(rb"[!-9;-~]+[ \t]*:|>From ")
+"""A mail's first header line (or a From_ line quoted there by an older mbox writer)."""
+
+
+def starts_mail(line: bytes, following: bytes) -> bool:
+    """Whether LINE, 'From ...' in an mbox, is a From_ line and FOLLOWING the first header of its mail -- not a
+    sentence of a body its writer left unquoted ('From what I know, ...'). A From_ line is bare (Thunderbird's
+    'From ') or holds a date."""
+    return ((not line[5:].strip() or MBOX_DATED.search(line) is not None)
+            and MBOX_FIELD.match(following) is not None)
+
+
+class MboxFile(mailbox.mbox):
+    """The stdlib's mbox, but for where a mail starts: the stdlib takes every line 'From ...' for one, so an
+    unquoted body line cuts its mail short and makes a false one of the rest. Here the file's first such line
+    starts a mail, any other one only as starts_mail says."""
+    _file: BinaryIO
+    _toc: dict[int, tuple[int, int]]
+    _next_key: int
+    _file_length: int
+
+    def _generate_toc(self) -> None:
+        starts: list[int] = []
+        stops: list[int] = []
+        self._file.seek(0)
+        at, blank, line = 0, False, self._file.readline()
+        while line:
+            following = self._file.readline()
+            if line.startswith(b"From ") and (not starts or starts_mail(line, following)):
+                if starts:
+                    stops.append(at - blank)  # without the blank line that separates two mails
+                starts.append(at)
+            at, blank, line = at + len(line), line == b"\n", following
+        if starts:
+            stops.append(at - blank)
+        self._toc = dict(enumerate(zip(starts, stops)))
+        self._next_key, self._file_length = len(starts), at
+
+
 class MboxFolder:
-    """An mbox through the stdlib; LOCK holds its lock (fcntl + dotlock, as
+    """An mbox through MboxFile; LOCK holds its lock (fcntl + dotlock, as
     mbox writers lock it) from here to close() -- for every writing run, so
     the file is opened for writing first: a refusal is Err 309 here, never
     the stdlib's silent read-only open whose lock then fails (EBADF)."""
@@ -5888,7 +5930,7 @@ class MboxFolder:
         try:
             if lock:
                 os.close(os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), 0o666))
-            self.box = mailbox.mbox(str(path), create=create)
+            self.box = MboxFile(str(path), create=create)
         except OSError as e:
             raise Err("309", f"{tilde(path)}: cannot be written as {pwd.getpwuid(os.getuid()).pw_name} "
                              f"({e.strerror}) -- nothing written to it; run it again once it can be", 2) from e
@@ -5917,12 +5959,31 @@ class MboxFolder:
     def raw(self, key: str) -> bytes:
         return crlf_separator_off(self.box.get_bytes(key))
 
+    def from_line(self, key: str) -> bytes:
+        fh = self.box.get_file(key, from_=True)
+        try:
+            return fh.readline()
+        finally:
+            fh.close()
+
     def entry(self, key: str) -> bytes:
+        """As it is in the file -- unless its From_ line starts a mail only as the file's first
+        (starts_mail): appended to another mbox, it would belong to the mail before it."""
+        raw = self.raw(key)
+        if not starts_mail(self.from_line(key), raw.partition(b"\n")[0]):
+            return as_mbox(raw, self.state(key))
         return crlf_separator_off(self.box.get_bytes(key, from_=True))
 
     def state(self, key: str) -> MailState:
-        md = mailbox.MaildirMessage(self.box.get_message(key))
-        return MailState(md.get_flags(), md.get_date(), md.get_subdir() == "new")
+        """The date: the From_ line's; one without (Thunderbird's bare 'From ') has the Date header's, else
+        the file's time. The line may hold any byte (an 8-bit sender)."""
+        md = mailbox.MaildirMessage(mailbox.mboxMessage(self.raw(key)))
+        try:
+            words = self.from_line(key).decode("ascii", "replace").split()
+            date = float(calendar.timegm(time.strptime(" ".join(words[-5:]), "%a %b %d %H:%M:%S %Y")))
+        except (ValueError, OverflowError):
+            date = date_header(self.head(key), self.path)
+        return MailState(md.get_flags(), date, md.get_subdir() == "new")
 
     def age(self, key: str) -> tuple[float, str]:
         """The file order: the first is the oldest."""
@@ -5978,6 +6039,14 @@ class MboxFolder:
                 self.box.close()
             return
         self.box.close()
+
+
+def date_header(head: bytes, path: Path) -> float:
+    """The Date header of a mail's HEAD, else the time of the file PATH it is in."""
+    try:
+        return email.utils.parsedate_to_datetime(str(parse_head(head).get("Date", ""))).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return path.stat().st_mtime
 
 
 def mh_sequences(d: Path) -> dict[str, set[int]]:
@@ -6039,11 +6108,7 @@ class MhFolder:
         n, s = int(key), self.seqs
         on = {"F": n in s.get("flagged", set()), "R": n in s.get("replied", set()),
               "S": n not in s.get("unseen", set())}
-        try:
-            date = email.utils.parsedate_to_datetime(str(parse_head(self.head(key)).get("Date", ""))).timestamp()
-        except (TypeError, ValueError, IndexError, OverflowError):
-            date = (self.path / key).stat().st_mtime
-        return MailState("".join(f for f, yes in on.items() if yes), date, False)
+        return MailState("".join(f for f, yes in on.items() if yes), date_header(self.head(key), self.path / key), False)
 
     def age(self, key: str) -> tuple[float, str]:
         """The message number: the lowest arrived first."""
@@ -6834,27 +6899,11 @@ def loc_identity(src: LocSource) -> str:
     return " ".join(one(d) for d in sorted(src.dirs))
 
 
-def from_line_date(mf: MboxFolder, key: str) -> float:
-    """An mbox mail's From_ line date, else the file's time."""
-    fh = mf.box.get_file(key, from_=True)
-    try:
-        line = fh.readline()
-    finally:
-        fh.close()
-    try:
-        return float(calendar.timegm(time.strptime(" ".join(line.decode("ascii", "replace").split()[-5:]),
-                                                   "%a %b %d %H:%M:%S %Y")))
-    except (ValueError, OverflowError):
-        return mf.path.stat().st_mtime
-
-
 def loc_open(src: LocSource) -> tuple[Folder, Callable[[str], float]]:
     """SRC's mails, and the date of a mail whose provider's Received line is missing."""
     shown = tilde(src.shown)
-    if src.fmt == "mbox":
-        mf = MboxFolder(shown, src.path)
-        return mf, lambda k: from_line_date(mf, k)
-    f: Folder = (MaildirFolder(shown, src.path) if src.fmt == "maildir" else
+    f: Folder = (MboxFolder(shown, src.path) if src.fmt == "mbox" else
+                 MaildirFolder(shown, src.path) if src.fmt == "maildir" else
                  MhFolder(shown, src.path) if src.fmt == "mh" else EmlxFolder(shown, src.path, src.dirs))
     return f, lambda k: f.state(k).date
 
@@ -22432,6 +22481,62 @@ def t_mailbox_convert(w: World, check: Checks) -> None:
           and verbose.startswith(f"{src}: maildir, 4 mails -> {t / 'cv3.mbox'}: new mbox\n") and "converted 4" in verbose)
 
 
+def t_mbox_from_lines(w: World, check: Checks) -> None:
+    """The real case: restoring old mboxes stopped on "'ascii' codec can't decode byte 0xc2 in position 30" -- a body
+    line, unquoted by the program that wrote the mbox, taken for a From_ line; and where such a line was ASCII, the
+    mail was cut there without a word, its rest made a mail of its own."""
+    t = w.t
+    said = mb_mail("said", "first\n\nFrom what I have been told,\u00a0it works\nmore\n\nFrom my side, yes.\n"
+                           "UPS): 10:30\nFrom : B Name\nTo : C Name\nlast\n")
+    quoted = mb_mail("quoted", "see below\n\nFrom Offers Mon Jan 11 21:05:43 2010\n\nX-Apparently-To: d@x.test\n\nend\n")
+    bare = mb_mail("bare")
+    xm = t / "x.mbox"
+    xm.write_bytes(b"From nobody\n" + mb_mail("one") + b"\n" + MB_FROM_LINE + said + b"\n" + b"From \n" + bare + b"\n"
+                   + b"From a@x.test Mon Nov  2 09:00 +0100 2026\n" + quoted + b"\n"
+                   + b"From \xc2\xa0b@x.test Mon Nov  2 09:00:00 2026\n" + mb_mail("byte") + b"\n")
+    os.utime(xm, (1_600_000_000, 1_600_000_000))
+    f = MboxFolder("x", xm)
+    ks = list(f.keys())
+    raws = [f.raw(k) for k in ks]
+    states = [f.state(k) for k in ks]
+    f.close()
+    check(f"mbox: a mail starts at a From_ line that is bare or dated and has a header below, and at the file's first "
+          f"one; a body line 'From ...' stays in its mail, whole {[len(r) for r in raws]}",
+          raws == [mb_mail("one"), said, bare, quoted, mb_mail("byte")])
+    when = 1_793_610_000.0
+    check(f"mbox: the date is the From_ line's, whatever bytes it holds; without one the Date header's, never the "
+          f"time of the run {[s.date for s in states]}", [s.date for s in states] == [when] * 5)
+    crlf = t / "crlf.mbox"
+    crlf.write_bytes(xm.read_bytes().replace(b"\n", b"\r\n"))
+    f = MboxFolder("crlf", crlf)
+    sums = [mail_sum(f.raw(k)) for k in f.keys()]
+    f.close()
+    check(f"mbox: written CRLF, the same mails {sums}", sums == [mail_sum(r) for r in raws])
+    r = w.run("mailbox", "convert", str(xm), f"{t / 'md'}/")
+    r2 = w.run("mailbox", "convert", f"{t / 'md'}/", str(t / "back.mbox"))
+    f = MboxFolder("back", t / "back.mbox")
+    back = sorted(mail_sum(f.raw(k)) for k in f.keys())
+    f.close()
+    check(f"mbox -> maildir -> mbox: the same five mails [{r.returncode} {r2.returncode}, {len(back)}]",
+          r.returncode == r2.returncode == 0 and len(md_mails(t / "md")) == 5 and back == sorted(mail_sum(x) for x in raws))
+    odd = t / "odd.mbox"
+    odd.write_bytes(b"From nobody\n" + mb_mail("odd") + b"\n")
+    headless = t / "headless"
+    md_put(headless, "1600000000.h", b"\nno header at all\n", None, 1_600_000_000)
+    all_ = t / "all.mbox"
+    all_.write_bytes(xm.read_bytes())
+    for src in (odd, headless):
+        r = w.run("mailbox", "merge", str(src), str(all_), "go")
+        check(f"mbox: merge {src.name} into an mbox: copied [{r.stdout.decode()!r} {r.stderr.decode()!r}]", r.returncode == 0)
+    r = w.run("mailbox", "merge", str(odd), str(all_), "go")
+    f = MboxFolder("all", all_)
+    got = [mail_sum(f.raw(k)) for k in f.keys()]
+    f.close()
+    check(f"mbox: a mail whose own From_ line has no date, and one with no header, are mails of their own in the mbox "
+          f"they are merged into, once [{len(got)}]",
+          got == [mail_sum(x) for x in (*raws, mb_mail("odd"), b"\nno header at all\n")])
+
+
 MH_NODATE: Final = b"From: a@x.test\nTo: me@site.test\nMessage-ID: <nd@x.test>\nSubject: s nd\n\nno date\nFrom here on\n"
 
 
@@ -30862,7 +30967,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",
                 "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
                 "rules_tested", "mailbox_kinds", "mailbox_id", "mailbox_merge", "mailbox_merge_refused",
-                "mailbox_merge_mbox", "mailbox_merge_interrupt", "mailbox_convert", "mailbox_duplicates",
+                "mailbox_merge_mbox", "mbox_from_lines", "mailbox_merge_interrupt", "mailbox_convert", "mailbox_duplicates",
                 "mailbox_diff", "mailbox_cli", "mailbox_merge_many", "mailbox_merge_archive", "mailbox_merge_plus",
                 "mailbox_merge_by_id", "mailbox_merge_sieve", "mailbox_merge_sources",
                 "mailbox_merge_race", "mailbox_duplicates_rm", "mailbox_duplicates_refused", "mailbox_duplicates_mbox_refused", "mailbox_duplicates_R", "mailbox_diff_more",

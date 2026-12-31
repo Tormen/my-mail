@@ -651,6 +651,12 @@ them, `merge` takes an MH folder as a source, `find --in` searches them;
 `duplicates` and `diff` refuse MH and name `convert`. Nothing needs root;
 nothing leaves the host.
 
+- **Where a mail starts in an mbox** -- at the file's first `From ` line, then
+  at each one that is bare (Thunderbird's) or holds a date, AND has a header
+  field on the next line. Any other line `From ...` is a body's (`From what I
+  know, ...`, left unquoted by the program that wrote the file) and stays in
+  its mail. The mail's date: the `From_` line's, else its Date header's, else
+  the file's mtime.
 - **The archive's one rule** (`archive_folder`, the same for `deliver`): the
   archive is a directory holding the maildirs `.INCOMING` and `.OUTGOING` (a
   stray non-dot `INCOMING/` beside them is no part of it). A mail goes to
