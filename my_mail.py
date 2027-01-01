@@ -727,6 +727,7 @@ class Site:
     config_search_dir: str = ""
     config_offer_dir: str = ""
     config_offer_note: str = ""
+    root_group: str = ""
 
 
 _SITE_LINE: Final = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"$')
@@ -764,7 +765,14 @@ def read_site(path: Path | None = None) -> Site:
                 log_base_dir=names.get("LOG_BASE_DIR") or Site.log_base_dir,
                 config_search_dir=names.get("CONFIG_SEARCH_DIR", ""),
                 config_offer_dir=names.get("CONFIG_OFFER_DIR", ""),
-                config_offer_note=names.get("CONFIG_OFFER_NOTE", ""))
+                config_offer_note=names.get("CONFIG_OFFER_NOTE", ""),
+                root_group=names.get("ROOT_GROUP", ""))
+
+
+def root_group_of(c: Config) -> str:
+    """Root's admin group on this machine: ROOT_GROUP from site.conf when set,
+    else root's primary group (wheel on macOS, root on Linux)."""
+    return c.site.root_group or grp.getgrgid(pwd.getpwnam("root").pw_gid).gr_name
 
 
 def config_search_paths(site: Site) -> list[str]:
@@ -3316,19 +3324,45 @@ def jobs_err_part(x: Look, old: dict[str, str], mem: dict[str, str]) -> tuple[Le
     """The WARNING, ERROR and Traceback lines the jobs' stderr files
     (jobs_err_files) gained since the last watch, except transient
     relay-unreachable lines kept in the queue (which relay and queue judge):
-    WARN, their count and the last one with its file. Each file's offset is
-    kept in MEM (taken from OLD)."""
+    WARN, their count and the last one with its file. Each file's offset and
+    last verdict are kept in MEM (taken from OLD); a file this user cannot
+    read is named beside watch's last verdict (WARN until watch has one)."""
     found: list[tuple[str, Path]] = []
+    unreadable: list[tuple[Level, str]] = []
+    me = pwd.getpwuid(os.getuid()).pw_name
     for path in jobs_err_files(x.c, job_users(x.c)).values():
         key = f"stderr {path}"
+        vkey = f"stderr-verdict {path}"
         if key in old:
             mem[key] = old[key]
-        found += [(ln, path) for ln in new_lines(mem, key, path)
-                  if JOB_TROUBLE.match(ln) and not JOB_TROUBLE_IGNORE.match(ln)]
-    if not found:
+        try:
+            lines = new_lines(mem, key, path)
+        except CannotCheck:
+            if vkey in old:
+                mem[vkey] = old[vkey]
+            level, at, text = (old.get(vkey, "").split("\t", 2) + ["", "", ""])[:3]
+            if level == "WARN" and at.isdigit() and text:
+                unreadable.append(("WARN", f"{path} not readable as {me} [watch {clock(int(at), x.now)}: {text}]"))
+            elif level == "ok" and at.isdigit():
+                unreadable.append(("ok", f"{path} not readable as {me} [watch {clock(int(at), x.now)}: ok]"))
+            else:
+                unreadable.append(("WARN", f"{path} not readable as {me} (root's watch has no verdict yet)"))
+            continue
+        path_found = [ln for ln in lines if JOB_TROUBLE.match(ln) and not JOB_TROUBLE_IGNORE.match(ln)]
+        if path_found:
+            mem[vkey] = f"WARN\t{x.now}\t{len(path_found)} WARNING/ERROR line(s) on the jobs' stderr, last: {path_found[-1][:160]}"
+            found += [(ln, path) for ln in path_found]
+        else:
+            mem[vkey] = f"ok\t{x.now}\tok"
+    parts: list[tuple[Level, str]] = []
+    if found:
+        last, path = found[-1]
+        parts.append(("WARN", f"{len(found)} WARNING/ERROR line(s) on the jobs' stderr, last: {last[:160]} [{path}]"))
+    parts += unreadable
+    if not parts:
         return None
-    last, path = found[-1]
-    return "WARN", f"{len(found)} WARNING/ERROR line(s) on the jobs' stderr, last: {last[:160]} [{path}]"
+    lvl: Level = "WARN" if any(lv == "WARN" for lv, _ in parts) else "ok"
+    return lvl, "; ".join(text for _, text in parts)
 
 
 def launchd_keys(text: str) -> dict[str, str]:
@@ -3960,9 +3994,11 @@ def newsyslog_text(c: Config) -> str:
     without N newsyslog would HUP syslogd. dovecot's own (dovecot_logs; one
     that is a LOCAL_USER log already stays that), root's 600: its master
     reopens them on SIGUSR1. The jobs' stderr (JOBS_ERR) too: LOCAL_USER's
-    as the others, root's read by group STATE_GROUP."""
+    as the others, root's own 600 (group ROOT_GROUP from site.conf, else
+    root's primary group)."""
     user = c.get("mailhost", "LOCAL_USER")
     group = grp.getgrgid(pwd.getpwnam(user).pw_gid).gr_name
+    rg = root_group_of(c)
     errs = jobs_err_files(c, (user, "root"))
     mine = [str(user_path(c, "watch", k)) for k in ("GETMAIL_LOG", "GETMAIL_OUT", "GETMAIL_ERR", "MDA_LOG")]
     mine += [str(errs[user])] if user in errs else []
@@ -3971,7 +4007,7 @@ def newsyslog_text(c: Config) -> str:
     return (f"# written by {SCRIPT_NAME} --install-mailhost ([watch] NEWSYSLOG_CONF); edits are overwritten\n"
             "# logfilename\t[owner:group]\tmode\tcount\tsize\twhen\tflags\t[pid_file]\t[sig_num]\n"
             + "".join(f"{f}\t{user}:{group}\t640\t7\t*\t@T00\tNJ\n" for f in mine)
-            + "".join(f"{f}\troot:{c.get('warn', 'STATE_GROUP')}\t640\t7\t*\t@T00\tNJ\n" for f in roots)
+            + "".join(f"{f}\troot:{rg}\t600\t7\t*\t@T00\tNJ\n" for f in roots)
             + "".join(f"{f}\troot:wheel\t600\t7\t*\t@T00\tJ\t{pid}\t{int(signal.SIGUSR1)}\n"
                       for f in dove if f not in mine))
 
@@ -14143,22 +14179,41 @@ def state_dir_item(c: Config, ins: Install, sd: Path, what: str) -> None:
 
 def jobs_err_items(c: Config, ins: Install, *users: str) -> dict[str, str]:
     """The directory of each of USERS' [watch] JOBS_ERR, made before launchd
-    is told to write there: root's read by group STATE_GROUP, another user's
-    owned by that user. Returns each user's file for the plist ('' when
+    is told to write there: root's own (0700, group ROOT_GROUP), another
+    user's owned by that user. Returns each user's file for the plist ('' when
     JOBS_ERR is empty: no StandardErrorPath)."""
     files = jobs_err_files(c, users)
+    rg = root_group_of(c)
     for u, f in files.items():
-        if u == "root":
-            state_dir_item(c, ins, f.parent, "the jobs' stderr")
-            continue
         d = f.parent
+        if u == "root":
+            def ok_root(d: Path = d) -> bool:
+                st = stat_of(d)
+                if st is None or not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700:
+                    return False
+                if os.geteuid() != 0:
+                    return True
+                return pwd.getpwuid(st.st_uid).pw_name == "root" and grp.getgrgid(st.st_gid).gr_name == rg
+
+            def mk_root(d: Path = d) -> bool:
+                d.mkdir(parents=True, exist_ok=True)
+                if os.geteuid() == 0:
+                    shutil.chown(d, user="root", group=rg)
+                d.chmod(0o700)
+                return True
+            ins.item(f"{d}: the jobs' stderr, root's (0700)", ok_root, mk_root,
+                     f"mkdir {d}; chown root:{rg}; chmod 700")
+            continue
+
+        def ok_user(d: Path = d, u: str = u) -> bool:
+            st = stat_of(d)
+            return st is not None and stat.S_ISDIR(st.st_mode) and pwd.getpwuid(st.st_uid).pw_name == u
 
         def mk(d: Path = d, u: str = u) -> bool:
             d.mkdir(parents=True, exist_ok=True)
             shutil.chown(d, user=u)
             return True
-        ins.item(f"{d}: the jobs' stderr, {u}'s", lambda d=d, u=u: d.is_dir() and pwd.getpwuid(d.stat().st_uid).pw_name == u,
-                 mk, f"mkdir {d}; chown {u}")
+        ins.item(f"{d}: the jobs' stderr, {u}'s", ok_user, mk, f"mkdir {d}; chown {u}")
     return {u: str(files[u]) if u in files else "" for u in users}
 
 
@@ -19624,10 +19679,10 @@ def t_site_conf(w: World, check: Checks) -> None:
           and c0.get("watch", "GETMAIL_OUT") == f"/var/log/{user}/getmail.out")
     farm.mkdir()
     sf.write_text(f'# the site\nDATA_BASE_DIR="/srv/data"\nLOG_BASE_DIR="/srv/log"\nCONFIG_SEARCH_DIR="{farm}"\n'
-                  f'CONFIG_OFFER_DIR="{t}/global"\nCONFIG_OFFER_NOTE="linked there by a run"\n')
+                  f'CONFIG_OFFER_DIR="{t}/global"\nCONFIG_OFFER_NOTE="linked there by a run"\nROOT_GROUP="admin"\n')
     site = read_site(sf)
     check(f"site: every key read [{site}]", site == Site("/srv/data", "/srv/log", str(farm), f"{t}/global",
-                                                          "linked there by a run"))
+                                                          "linked there by a run", "admin"))
     c = Config(["x"], p, site=site)
     lu = c.get("mailhost", "LOCAL_USER")
     check(f"site: a user's state, the shared state and a log under its bases [{c.get('warn', 'QUEUE_DIR')} "
@@ -20051,8 +20106,8 @@ def t_jobs_err_cpu_budget(w: World, check: Checks) -> None:
     lines: list[str] = []
     made = jobs_err_items(c, Install(Out(), True, lines), "root")
     d = t / "je" / "root"
-    check(f"install-host go: the jobs' stderr directory made before launchd writes there, 0750 [{made}]",
-          made == {"root": err} and d.is_dir() and d.stat().st_mode & 0o777 == 0o750)
+    check(f"install-host go: the jobs' stderr directory made before launchd writes there, root's 0700 [{made}]",
+          made == {"root": err} and d.is_dir() and d.stat().st_mode & 0o777 == 0o700)
     for j in JOBS_OWN:
         lc_job(w, f"{pre}_{j}", 3)
     lc_job(w, "eu.test.getmail", 3)
@@ -20095,6 +20150,96 @@ def t_jobs_err_cpu_budget(w: World, check: Checks) -> None:
     p5 = look()
     check(f"jobs: non-transient relay refusal (rc 127) on jobs' stderr -- still WARN [{p5.level}] [{p5.text}]",
           p5.level == "WARN" and "1 WARNING/ERROR line(s)" in p5.text and "no handler" in p5.text)
+
+
+def t_jobs_err_unreadable(w: World, check: Checks) -> None:
+    """hub 2026-12-30: root's log folder is root-only 0700; my-mail asks for
+    0700 on root's jobs' stderr dir too (no churn), reports [??] when a
+    regular user cannot stat it, and status as that user says it could not
+    read root's jobs.err beside watch's verdict."""
+    conf = jobs_world(w, True)
+    c = conf()
+    t, pre = w.t, c.get("warn", "LAUNCHD_PREFIX")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for j in (*JOBS_OWN, *JOBS_MBOX):
+        lc_job(w, f"{pre}_{j}", 3)
+    lc_job(w, "eu.test.getmail", 3)
+    lc_job(w, "com.apple.postfix.master", 0)
+    rd = t / "je" / "root"
+    ud = t / "je" / me
+    rd.mkdir(parents=True, exist_ok=True)
+    ud.mkdir(parents=True, exist_ok=True)
+    rd.chmod(0o750)
+    lines: list[str] = []
+    jobs_err_items(c, Install(Out(), False, lines), "root")
+    check(f"jobs_err_items: root dir at 0750 is [FIX] to root's (0700) [{lines}]",
+          len(lines) == 1 and lines[0] == f"[FIX] {rd}: the jobs' stderr, root's (0700)")
+    lines = []
+    jobs_err_items(c, Install(Out(), True, lines), "root")
+    check(f"jobs_err_items go: tightened to 0700 [{lines}]",
+          lines == [f"[done] {rd}: the jobs' stderr, root's (0700)"] and stat.S_IMODE(rd.stat().st_mode) == 0o700)
+    lines = []
+    jobs_err_items(c, Install(Out(), False, lines), "root")
+    check(f"jobs_err_items: look-only after 0700 is [ok], no churn [{lines}]",
+          lines == [f"[ ok ] {rd}: the jobs' stderr, root's (0700)"])
+    if os.geteuid() == 0:
+        return
+    rerr = rd / "jobs.err"
+    uerr = ud / "jobs.err"
+    rerr.write_text("")
+    uerr.write_text("")
+    t0 = 1_000_000
+    # 1. Watch as a reader sees root's jobs.err clean -> saves ok verdict
+    mem_ok: dict[str, dict[str, str]] = {}
+    p_init = jobs_row(Look(c, Out(quiet=True), t0, 0, mem_ok))
+    check(f"jobs: watch with readable jobs.err is ok and stores verdict [{p_init.level}] [{mem_ok['jobs']}]",
+          p_init.level == "ok" and mem_ok["jobs"].get(f"stderr-verdict {rerr}") == f"ok\t{t0}\tok")
+    # 2. Watch sees a WARNING on root's jobs.err -> saves WARN verdict
+    mem_warn: dict[str, dict[str, str]] = {k: dict(v) for k, v in mem_ok.items()}
+    with rerr.open("ab") as fh:
+        fh.write(f"{SCRIPT_NAME}: WARNING: root job fault\n".encode())
+    p_w = jobs_row(Look(c, Out(quiet=True), t0 + 60, t0, mem_warn))
+    check(f"jobs: watch sees root WARNING and records it [{p_w.level}] [{p_w.text}]",
+          p_w.level == "WARN" and "root job fault" in p_w.text
+          and mem_warn["jobs"].get(f"stderr-verdict {rerr}", "").startswith(f"WARN\t{t0 + 60}\t"))
+    # Lock a parent dir as root's 0700 log directory appears to a regular user
+    rd.chmod(0o000)
+    try:
+        # install look-only as non-root behind an unreadable parent: [ ?? ] cannot check, never [FIX]
+        w_parent = t / "je" / "root-parent"
+        w_parent.mkdir(parents=True, exist_ok=True)
+        (w_parent / "my-mail").mkdir(exist_ok=True)
+        w.add_conf(f"[watch]\nJOBS_ERR = {w_parent}/my-mail/jobs.err\n")
+        c_p = conf()
+        w_parent.chmod(0o000)
+        try:
+            lines = []
+            jobs_err_items(c_p, Install(Out(), False, lines), "root")
+            check(f"jobs_err_items as non-root behind 0000 parent: [??] cannot check, never [FIX] [{lines}]",
+                  len(lines) == 1 and lines[0].startswith("[ ?? ] ") and "cannot be read" in lines[0])
+        finally:
+            w_parent.chmod(0o700)
+        # status with no watch verdict yet: WARN naming unreadable root jobs.err
+        p_none = jobs_row(Look(c, Out(quiet=True), t0 + 120, 0, {}))
+        check(f"jobs as non-root without watch verdict: WARN naming unreadable root jobs.err [{p_none.level}] [{p_none.text}]",
+              p_none.level == "WARN" and f"{rerr} not readable as {me} (root's watch has no verdict yet)" in p_none.text)
+        # status with watch's ok verdict: ok, explicitly naming unreadable root jobs.err beside watch time
+        p_ok = jobs_row(Look(c, Out(quiet=True), t0 + 120, t0, {k: dict(v) for k, v in mem_ok.items()}))
+        check(f"jobs as non-root with watch ok verdict: ok, says root jobs.err not readable [{p_ok.level}] [{p_ok.text}]",
+              p_ok.level == "ok" and f"{rerr} not readable as {me} [watch {clock(t0, t0 + 120)}: ok]" in p_ok.text)
+        # status with watch's WARN verdict: WARN carrying watch's message beside unreadable notice
+        p_bw = jobs_row(Look(c, Out(quiet=True), t0 + 120, t0 + 60, {k: dict(v) for k, v in mem_warn.items()}))
+        check(f"jobs as non-root with watch WARN verdict: WARN with watch text and unreadable notice [{p_bw.level}] [{p_bw.text}]",
+              p_bw.level == "WARN" and f"{rerr} not readable as {me} [watch {clock(t0 + 60, t0 + 120)}: " in p_bw.text
+              and "root job fault" in p_bw.text)
+        # user's own jobs.err is STILL checked live even when root's is unreadable
+        with uerr.open("ab") as fh:
+            fh.write(f"{SCRIPT_NAME}: WARNING: user triage fault\n".encode())
+        p_live = jobs_row(Look(c, Out(quiet=True), t0 + 120, t0, {k: dict(v) for k, v in mem_ok.items()}))
+        check(f"jobs as non-root: user's own jobs.err checked live beside unreadable root jobs.err [{p_live.level}] [{p_live.text}]",
+              p_live.level == "WARN" and "user triage fault" in p_live.text and f"{rerr} not readable as {me}" in p_live.text)
+    finally:
+        rd.chmod(0o700)
 
 
 def slot_world(w: World) -> Path:
@@ -22320,11 +22465,14 @@ def t_logs_install(w: World, check: Checks) -> None:
           and [r[0] for r in rules] == [os.path.join(home, ".getmail.log"), f"{log}/{user}/getmail.out",
                                         f"{log}/{user}/getmail.err", os.path.join(home, ".procmail.log"),
                                         f"{w.t}/je/{user}/jobs.err", f"{w.t}/je/root/jobs.err"])
-    check("logs install go: LOCAL_USER's with its group, root's with STATE_GROUP, 640, 7 kept, any size, daily at "
+    check("logs install go: LOCAL_USER's with its group 640, root's with ROOT_GROUP 600, 7 kept, any size, daily at "
           "midnight, N + J",
           all(r[1].startswith(f"{user}:") and len(r[1]) > len(user) + 1 for r in rules[:5])
-          and rules[5][1] == f"root:{c.get('warn', 'STATE_GROUP')}"
-          and all(r[2:] == ["640", "7", "*", "@T00", "NJ"] for r in rules) and len(rules) == 6)
+          and all(r[2:] == ["640", "7", "*", "@T00", "NJ"] for r in rules[:5])
+          and rules[5][1:] == [f"root:{root_group_of(c)}", "600", "7", "*", "@T00", "NJ"] and len(rules) == 6)
+    c_site = Config(c.files, c.parser, site=Site(root_group="admin"))
+    check("logs install: site.conf ROOT_GROUP sets root's jobs.err newsyslog group to match my-fix-permissions",
+          f"{w.t}/je/root/jobs.err\troot:admin\t600\t7\t*\t@T00\tNJ\n" in newsyslog_text(c_site))
     lines = []
     ins = Install(Out(), True, lines)
     install_spacelogs_items(c, ins)
@@ -22350,7 +22498,7 @@ def t_logs_install_dovecot(w: World, check: Checks) -> None:
     ins = Install(Out(), True, [])
     install_spacelogs_items(conf(), ins)
     rules = [ln.split("\t") for ln in (ns.read_text() if ns.exists() else "").splitlines() if not ln.startswith("#")]
-    dove = [r for r in rules if r[1] == "root:wheel"]
+    dove = [r for r in rules if r[1] == "root:wheel" and len(r) > 7]
     check(f"logs install, [dovecot]: dovecot's three log files, root's 600, rotated like the mail logs, its master "
           f"signalled to reopen them [{dove}]",
           [r[0] for r in dove] == ["/var/log/dovecot.log", "/var/log/dovecot-info.log", "/var/log/dovecot-debug.log"]
@@ -31505,7 +31653,7 @@ def t_apple_mail(w: World, check: Checks) -> None:
 
 TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_no_stream_swap", "suite_private_terms", "tests_titles", "interval", "warn", "verb_help", "warn_must_send", "warn_no_queue", "warn_prio", "queue", "heartbeat", "flood", "locked", "warn_t", "accept", "accept_ceiling", "flush_ceiling", "watch", "watch_getmail_leftovers",
                 "probe", "test_mail", "local", "local_maildrop", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
-                "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
+                "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "jobs_err_unreadable", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
                 "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",

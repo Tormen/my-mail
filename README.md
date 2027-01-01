@@ -240,9 +240,11 @@ instead of bouncing it.
   launchd hands a job no terminal: each my-mail job's stderr, that WARNING
   included, is appended to `[watch] JOBS_ERR` (default
   `{{log}}/{{user}}/my-mail/jobs.err`, `{{user}}` the job's: root's, and
-  LOCAL_USER's for triage), whose directory the install makes; the `jobs`
-  row WARNs on its new WARNING, ERROR and Traceback lines. Empty, the jobs
-  are written without a stderr file.
+  LOCAL_USER's for triage), whose directory the install makes (root's own
+  `0700`, rotated `0600` under `ROOT_GROUP`); the `jobs` row WARNs on its new
+  WARNING, ERROR and Traceback lines, and when a user cannot read a file
+  (`status` as `LOCAL_USER`), says so beside watch's last verdict (WARN until
+  watch has one). Empty, the jobs are written without a stderr file.
 - **`deliver --account <NAME>`** -- the mailbox host's one delivery
   program (getmail's destination, postfix's `mymail` service): one mail on
   stdin is stamped `My-Mail-Account:`, `My-Mail-ID:` (which mail: the
@@ -618,7 +620,7 @@ fails is a WARNING, which the `jobs` row shows.
 | `relay` | the mailbox host | the relay transport's last tick of `REMOTE` is FAIL with no newer answer of the relay, or STALE (WARN: a message failed) |
 | `queue` | every host, while the relay answers | warnings waiting longer than `QUEUE_WARN` (WARN) |
 | `flood guard` | nobody (shown) | repeats held back (WARN) |
-| `jobs` | every host | a my-mail job, a `JOBS_EXTRA` job or the postfix master not loaded; a job whose run counter has not moved within max(2 x its interval, 2 x `WATCH_INTERVAL`); the non-zero exit code of getmail's job, the archive's or a `:exit` one (getmail's 127 is shown only: a run failed for an account or a message, which `fetch` and `fetch log` judge); WARN: a WARNING, ERROR or Traceback line a my-mail job wrote to `JOBS_ERR` since the last watch (except transient relay-unreachable lines kept in the queue, rc 255 / 124, which `relay` and `queue` judge) |
+| `jobs` | every host | a my-mail job, a `JOBS_EXTRA` job or the postfix master not loaded; a job whose run counter has not moved within max(2 x its interval, 2 x `WATCH_INTERVAL`); the non-zero exit code of getmail's job, the archive's or a `:exit` one (getmail's 127 is shown only: a run failed for an account or a message, which `fetch` and `fetch log` judge); WARN: a WARNING, ERROR or Traceback line a my-mail job wrote to `JOBS_ERR` since the last watch (except transient relay-unreachable lines kept in the queue, rc 255 / 124, which `relay` and `queue` judge); as a user who cannot read a `JOBS_ERR` file, it is named beside watch's last verdict (WARN until watch has one) |
 | `accounts` | every host with the secrets repository and `[account:*]` | a program account with no password in the record (FAIL); a copy on this host that differs from what the record makes of it, missing, not its user's or not 0600 (WARN) -- root only, as you watch's verdict (ACCOUNTS) |
 | `heartbeats` | the mailbox host | a host's heartbeat older than `HEARTBEAT_MAX_AGE` |
 | `watchers` | the mailbox host; the relay for the mailbox host's | a `WATCHED_HOSTS` host with no watch line, or one older than 3 x the interval it states (its line rides the next tick); this host's own missing line on its first watch run is none yet, no fault (a run reports after it judges); another host's own FAIL is shown, never this row's level |
