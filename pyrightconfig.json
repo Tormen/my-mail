@@ -1,0 +1,5 @@
+{
+  "include": ["my_mail.py", "my_term.py", "triage_rules.py"],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.10"
+}
