@@ -5675,9 +5675,35 @@ def redate(out: Out, d: Dove, late: list[Late]) -> int:
     the file again. Returns how many mails were dated; Err 088 when doveadm
     refuses."""
     done: dict[str, list[str]] = {}
+    cur_index: dict[Path, dict[str, list[Path]]] = {}
+
+    def moved_in(cur: Path, base: str) -> list[Path]:
+        by_id = cur_index.get(cur)
+        if by_id is None:
+            built: dict[str, list[Path]] = {}
+            try:
+                with os.scandir(cur) as it:
+                    for de in it:
+                        if ":" in de.name:
+                            built.setdefault(de.name.split(":", 1)[0], []).append(Path(de.path))
+            except FileNotFoundError:
+                pass
+            for paths in built.values():
+                if len(paths) > 1:
+                    paths.sort()
+            cur_index[cur] = built
+            by_id = built
+        return by_id.get(base, [])
+
     for x in late:
         base = storage_id(x.file)  # a move to cur/ adds ':2,<flags>'
-        for f in (x.file, *sorted((x.file.parent.parent / "cur").glob(glob.escape(base) + ":*"))):
+        try:
+            os.utime(x.file, (x.received, x.received))
+            done.setdefault(x.folder, []).append(base)
+            continue
+        except FileNotFoundError:
+            pass
+        for f in moved_in(x.file.parent.parent / "cur", base):
             try:
                 os.utime(f, (x.received, x.received))
             except FileNotFoundError:
