@@ -551,11 +551,13 @@ WARN_FOLDER = .warn
 WARN_IN =
 # what needs you: a folder of MAILDIR as `mailbox put` names it ('Mine/ai'),
 # made when missing -- every warning, triage alert and watch FAIL copy that
-# needs you goes here, nothing into INBOX
+# needs you goes here, up to PASS_BUDGET a day; nothing into INBOX
 PASS_FOLDER = Mine
-# at most this many mails a day into PASS_FOLDER -- the last resort, not a
-# report; over it, status's triage row WARNs naming the senders that passed
-# most (`triage status` shows each day's pass against it); nothing is mailed
+# at most this many mails a day into PASS_FOLDER, whatever wrote them
+# (--prio, a test mail, watch's FAIL copy too) -- the last resort, not a
+# report. The next ones that day stay unread in WARN_FOLDER, KEPT in
+# TRIAGE_LOG; status's triage row then WARNs naming the senders with most
+# (`triage status` shows each day's kept and pass); nothing is mailed
 PASS_BUDGET = 5
 # hosts whose daily heartbeat is expected; after HEARTBEAT_DEADLINE (an hour,
 # about one after [warn] HEARTBEAT_HOUR) the ones missing that day are alerted
@@ -567,8 +569,8 @@ FLAP_WINDOW = 1h
 # a problem passed to you stays open this long: the same one again is no news
 REPEAT_WINDOW = 24h
 # a sender's --prio warnings go straight to PASS_FOLDER (marked important) up
-# to PRIO_MAX within PRIO_WINDOW; the rest stay read in WARN_FOLDER and one
-# alert names the broken sender and how many were held
+# to PRIO_MAX within PRIO_WINDOW (and to PASS_BUDGET); the rest stay read in
+# WARN_FOLDER and one alert names the broken sender and how many were held
 PRIO_MAX = 1
 PRIO_WINDOW = 1h
 # a warning via the relay is proven by this server's own Authentication-Results
@@ -4065,8 +4067,9 @@ def accounts_row(x: Look) -> Piece:
 
 def triage_row(x: Look) -> Piece:
     """Mails that reached PASS_FOLDER today and yesterday, from TRIAGE_LOG by
-    the day each got there, against [triage] PASS_BUDGET: either day over it
-    WARNs, naming the three senders that passed most on days over budget."""
+    the day each got there, against [triage] PASS_BUDGET, and those kept in
+    WARN_FOLDER because it was used up: a day with either over it WARNs,
+    naming the three senders with most such mails on those days."""
     budget = int(x.c.get("triage", "PASS_BUDGET"))
     lf = user_path(x.c, "triage", "TRIAGE_LOG")
     try:
@@ -4078,21 +4081,20 @@ def triage_row(x: Look) -> Piece:
     today = datetime.date.fromtimestamp(x.now)
     yesterday = today - datetime.timedelta(days=1)
     days = {today.isoformat(): "today", yesterday.isoformat(): "yesterday"}
-    passes = {day: Counter[str]() for day in days}
-    for day, sender in filter(None, map(logged_pass, lines)):
-        if day in passes:
-            passes[day][sender] += 1
-    counts = {day: senders.total() for day, senders in passes.items()}
-    text = ", ".join(f"{days[day]} {count}/{budget}" for day, count in counts.items())
+    logged = [p for p in map(logged_pass, lines) if p is not None and p.day in days]
+    passed = Counter(p.day for p in logged if not p.kept)
+    kept = Counter(p.day for p in logged if p.kept)
+    text = ", ".join(f"{name} {passed[day]}/{budget}" + (f" (+{kept[day]} kept)" if kept[day] else "")
+                     for day, name in days.items())
     text += f" into {x.c.get('triage', 'PASS_FOLDER')} [{lf}]"
-    over_budget = [day for day, count in counts.items() if count > budget]
+    over_budget = [day for day in days if passed[day] > budget or kept[day]]
     if not over_budget:
         return Piece("triage", "ok", text)
-    senders: Counter[str] = Counter()
-    for day in over_budget:
-        senders.update(passes[day])
+    senders = Counter(p.sender for p in logged if p.day in over_budget)
     top = sorted(senders.items(), key=lambda s: (-s[1], s[0]))[:3]
-    return Piece("triage", "WARN", f"{text} -- over PASS_BUDGET; most: " + ", ".join(f"{s} {n}" for s, n in top))
+    where = f", kept unread in {x.c.get('triage', 'WARN_FOLDER')}" if kept else ""
+    return Piece("triage", "WARN", f"{text} -- over PASS_BUDGET{where}; most: "
+                                   + ", ".join(f"{s} {n}" for s, n in top))
 
 
 SCAN_UNTIL: Final = ".scan-until"
@@ -4395,46 +4397,101 @@ def watch_step(st: WatchState, verdicts: list[tuple[Piece, bool]], now: int) -> 
     return alerts
 
 
-def attention_put(c: Config, data: bytes) -> Path:
-    """A mail that needs you, into [triage] PASS_FOLDER of LOCAL_USER's
-    maildir -- never INBOX, which is sieve's leftovers -- stamped as `mailbox
-    put` stamps (My-Mail-ID, My-Mail-Sum on top; the My-Mail-Account deliver
-    stamped kept), so its ID greps in its file. The folder is made and
-    subscribed when missing, so a mail client shows it; a root job's file is
-    given to that user."""
+@dataclass(frozen=True)
+class Attention:
+    """What attention_put did with a mail: its copy in PASS_FOLDER (None: the
+    day's PASS_BUDGET is used up, nothing written) and its TRIAGE_LOG line."""
+    copy: Path | None
+    line: str
+
+
+def attention_put(c: Config, data: bytes, host: str, subject: str, why: str) -> Attention:
+    """The ONE way into [triage] PASS_FOLDER of LOCAL_USER's maildir, for every
+    mail that needs you: at most PASS_BUDGET a calendar day, counted from
+    TRIAGE_LOG's PASS lines under that file's lock, so deliver, the triage job
+    and root's watch share the one budget. Within it the mail is written and
+    logged `PASS <why>`; over it nothing is written, it is logged `KEPT <why>`
+    and the caller leaves the warning unread in WARN_FOLDER. A budget that
+    cannot be read lets the mail through (doubt means it needs you), said in
+    DELIVER_LOG."""
+    d = folder_dir(maildir_of(c), c.get("triage", "PASS_FOLDER"))
+    if d == maildir_of(c):
+        raise Err("290", f"[triage] PASS_FOLDER = {c.get('triage', 'PASS_FOLDER')}: INBOX takes no warning -- name a folder (Mine)", 2)
+    line = log_line(host, subject, f"PASS {why}")
+    entry = log_entry(line)
+    log: BinaryIO | None = None
+    try:
+        try:
+            log = triage_log_locked(c)
+            budget = int(c.get("triage", "PASS_BUDGET"))
+            n = sum(1 for x in map(logged_pass, log.read().decode(errors="replace").splitlines())
+                    if x is not None and x.day == entry[:10] and not x.kept)
+        except (OSError, ValueError) as e:
+            deliver_log(c, "-", mail_id(data), f"PASS_BUDGET not checked: {type(e).__name__}: {e} -- '{subject}' "
+                                               f"goes into {c.get('triage', 'PASS_FOLDER')}")
+            budget, n = 1, 0
+        copy = None
+        if n < budget:
+            copy = attention_write(c, d, with_header(data, f"X-My-Mail-Triage: PASS {why}"))
+        else:
+            line = log_line(host, subject, f"KEPT {why} (over PASS_BUDGET {n}/{budget})")
+            entry = log_entry(line)
+        if log is not None:
+            try:
+                log.write(entry.encode())
+            except OSError as e:
+                deliver_log(c, "-", mail_id(data), f"triage log not written: {e}: {line}")
+        return Attention(copy, line)
+    finally:
+        if log is not None:
+            log.close()  # releases the lock
+
+
+def attention_write(c: Config, d: Path, data: bytes) -> Path:
+    """DATA into D, PASS_FOLDER's directory, stamped as `mailbox put` stamps
+    (My-Mail-ID, My-Mail-Sum on top; the My-Mail-Account deliver stamped
+    kept), so its ID greps in its file. The folder is made and subscribed
+    when missing, so a mail client shows it."""
     account = email.message_from_bytes(header_of(data)).get("My-Mail-Account")
     data = stamp(data, None if account is None else str(account).strip())
-    md = maildir_of(c)
     name = c.get("triage", "PASS_FOLDER")
-    d = folder_dir(md, name)
-    if d == md:
-        raise Err("290", f"[triage] PASS_FOLDER = {name}: INBOX takes no warning -- name a folder (Mine)", 2)
     new = not d.is_dir()
-    folder_made(md, name)
+    folder_made(maildir_of(c), name)
     if new:
-        subscribe(Out(), md, name)
+        subscribe(Out(), maildir_of(c), name)
     p = maildir_put(d, data, mail_id(data))
-    if os.getuid() == 0:
-        user = c.get("mailhost", "LOCAL_USER")
-        for x in ([d, d / "cur", d / "new", d / "tmp", d / "maildirfolder"] if new else []) + [p]:
-            shutil.chown(x, user=user)
+    given_to_user(c, ([d, d / "cur", d / "new", d / "tmp", d / "maildirfolder"] if new else []) + [p])
     return p
 
 
-def attention_alert(c: Config, subject: str, body: str, why: str) -> None:
+def given_to_user(c: Config, paths: list[Path]) -> None:
+    """What a root job made in LOCAL_USER's folders: given to that user."""
+    if os.getuid() == 0:
+        for x in paths:
+            shutil.chown(x, user=c.get("mailhost", "LOCAL_USER"))
+
+
+def attention_alert(c: Config, subject: str, body: str, why: str, logged: str = "") -> None:
     """A mail of this host's own written into PASS_FOLDER directly -- nothing
-    that could be broken (postfix, the relay, getmail) lies on its way."""
+    that could be broken (postfix, the relay, getmail) lies on its way; over
+    the day's PASS_BUDGET into WARN_FOLDER, unread. LOGGED: what TRIAGE_LOG
+    calls one of triage's own alerts (its host '-'); none: HOST and SUBJECT."""
     h = hostname_short()
     mail = (f"From: {c.get('relay', 'MAIL_FROM')}\nTo: {c.get('relay', 'MAIL_TO')}\nSubject: [{h}] {subject}\n"
             f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S %z')}\nX-My-Warn-Host: {h}\n"
-            f"X-My-Mail-Triage: PASS {why}\n\n{body}\n\n{host_facts(c)}").encode()
-    attention_put(c, mail)
+            f"\n{body}\n\n{host_facts(c)}").encode()
+    if attention_put(c, mail, "-" if logged else h, logged or subject, why).copy is None:
+        wf = maildir_of(c) / c.get("triage", "WARN_FOLDER")
+        new = not wf.is_dir()
+        p = maildir_put(wf, stamp(mail), mail_id(mail))
+        given_to_user(c, ([wf, wf / "cur", wf / "new", wf / "tmp"] if new else []) + [p])
 
 
 def send_alerts(c: Config, out: Out, alerts: list[Alert]) -> None:
     """Queued exempt from the flood guard -- WATCH_AGREE and the flapping rule are
     their damping. On the mailbox host a FAIL goes through the relay only AND
-    straight into PASS_FOLDER: the broken path never carries the only copy."""
+    straight into PASS_FOLDER (over PASS_BUDGET: WARN_FOLDER, unread): the
+    broken path never carries the only copy."""
     q = Queue(c, out)
     mbox = is_mailbox_host(c)
     for a in alerts:
@@ -11227,6 +11284,7 @@ class TriageDay:
     n: int = 0
     last: str = ""
     alerted: bool = False
+    kept: int = 0  # needed you, over PASS_BUDGET: unread in WARN_FOLDER
 
 
 @dataclass
@@ -11274,7 +11332,8 @@ def triage_load(path: Path) -> TriageState:
                         int(h["until"]), str(h.get("problem", ""))) for h in j["held"]]
         opened = [tr.Open(str(o["problem"]), str(o["copy"]), int(o["since"])) for o in j.get("open", [])]
         days = {str(d): TriageDay({str(k): str(v) for k, v in x["hb"].items()}, int(x["ack"]), int(x["hold"]),
-                                  int(x["passed"]), int(x["n"]), str(x["last"]), bool(x["alerted"]))
+                                  int(x["passed"]), int(x["n"]), str(x["last"]), bool(x["alerted"]),
+                                  int(x.get("kept", 0)))
                 for d, x in j["days"].items()}
         since = int(j["since"])
         prio = {str(k): PrioState([int(t) for t in x.get("passed", [])], int(x.get("held", 0)),
@@ -11389,11 +11448,41 @@ def in_folder(folder: Path, key: str) -> Path | None:
     return None
 
 
+def log_entry(line: str) -> str:
+    return f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n"
+
+
 def triage_log(c: Config, line: str) -> None:
+    """A decision that brings PASS_FOLDER nothing; attention_put logs its own."""
     lf = user_path(c, "triage", "TRIAGE_LOG")
     lf.parent.mkdir(parents=True, exist_ok=True)
     with lf.open("a") as fh:
-        fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n")
+        fh.write(log_entry(line))
+
+
+def triage_log_said(c: Config, line: str, mid: str, account: str) -> None:
+    """triage_log for deliver: a log that cannot be written fails no delivery."""
+    try:
+        triage_log(c, line)
+    except OSError as e:
+        deliver_log(c, account, mid, f"triage log not written: {e}")
+
+
+def triage_log_locked(c: Config) -> BinaryIO:
+    """TRIAGE_LOG open at its start, every write appended at once, flock'ed
+    until closed; made for LOCAL_USER, whoever runs."""
+    lf = user_path(c, "triage", "TRIAGE_LOG")
+    made = [x for x in (lf.parent, lf) if not x.exists()]
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    fh = lf.open("a+b", buffering=0)
+    try:
+        given_to_user(c, made)
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.seek(0)
+    except OSError:
+        fh.close()
+        raise
+    return cast(BinaryIO, fh)
 
 
 def log_line(host: str, subject: str, verdict: str) -> str:
@@ -11402,21 +11491,30 @@ def log_line(host: str, subject: str, verdict: str) -> str:
     return f"{host:<6} {subject[:40]:<40} {verdict}"
 
 
-LOGGED_PASS: Final = re.compile(r"(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d  (\S+) +(.{40}) PASS ")
+LOGGED_PASS: Final = re.compile(r"(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d  (\S+) +(.{40}) (PASS|KEPT) ")
 
 
-def logged_pass(line: str) -> tuple[str, str] | None:
-    """A TRIAGE_LOG line (as triage_log wrote log_line) -> (day, sender) when
-    its mail reached PASS_FOLDER, else None."""
+@dataclass(frozen=True)
+class LoggedPass:
+    """A TRIAGE_LOG line of a mail that needs you: in PASS_FOLDER since DAY,
+    or KEPT unread in WARN_FOLDER, that day's PASS_BUDGET used up."""
+    day: str
+    sender: str
+    kept: bool
+
+
+def logged_pass(line: str) -> LoggedPass | None:
+    """A TRIAGE_LOG line as attention_put wrote it, None for any other."""
     m = LOGGED_PASS.match(line)
-    return (m.group(1), tr.warn_sender(m.group(2), m.group(3))) if m else None
+    return LoggedPass(m.group(1), tr.warn_sender(m.group(2), m.group(3)), m.group(4) == "KEPT") if m else None
 
 
 def decision_line(w: tr.WarnMail, v: tr.Verdict, held: list[tr.Held]) -> str:
+    """An ACK's or a HOLD's TRIAGE_LOG line; a PASS's is attention_put's."""
     extra = (f" until {time.strftime('%H:%M', time.localtime(v.until))}" if v.kind == "HOLD"
              else " (flap with " + ", ".join(time.strftime('%H:%M:%S', time.localtime(h.since))
                                              for h in held if h.key in v.acks) + ")" if v.acks
-             else f" {v.reason}" if v.kind == "PASS" or v.code == "R009" else "")
+             else f" {v.reason}" if v.code == "R009" else "")
     return log_line(w.host, w.subject, f"{v.kind:<4} {v.code}{extra}")
 
 
@@ -11437,7 +11535,7 @@ def mark_important(data: bytes) -> bytes:
 
 
 def prio_maybe_alert(c: Config, snd: str, ps: PrioState, now: int, force_due: bool = False) -> bool:
-    """Send ONE broken-sender alert into PASS_FOLDER for SND's current
+    """Write ONE broken-sender alert (attention_alert) for SND's current
     PRIO_WINDOW burst of held --prio mails. Never sends a second alert for
     the same burst."""
     win = c.seconds("triage", "PRIO_WINDOW")
@@ -11454,19 +11552,26 @@ def prio_maybe_alert(c: Config, snd: str, ps: PrioState, now: int, force_due: bo
             f"this sender during the window stay in {wf}, none lost).\n"
             + (f"\nSubjects seen:\n{samples}\n" if samples else ""))
     attention_alert(c, f"my-mail triage: broken --prio sender {snd} ({ps.held} held in {wf})",
-                    body, "triage's own alert")
-    triage_log(c, log_line("-", f"broken --prio sender {snd}: {ps.held} held", "PASS triage"))
+                    body, "triage's own alert", logged=f"broken --prio sender {snd}: {ps.held} held")
     ps.alerted = now
     ps.alerted_held = ps.held
     return True
 
 
-def triage_passed(c: Config, st: TriageState, data: bytes, header: str, problem: str, now: int) -> None:
-    """A warning that needs you: its copy into PASS_FOLDER, its problem OPEN
-    from now on (an older entry of the same problem replaced)."""
-    q = attention_put(c, with_header(data, header))
-    if problem:
-        st.open = [o for o in st.open if o.problem != problem] + [tr.Open(problem, q.name, now)]
+def triage_passed(c: Config, st: TriageState, day: TriageDay, p: Path, data: bytes, h: tr.Held, why: str) -> str:
+    """The warning H, filed as P, needs you -> its TRIAGE_LOG line. Its copy
+    in PASS_FOLDER: P read, its problem OPEN from now on (an older entry of
+    the same problem replaced). Over PASS_BUDGET: P stays unread and its
+    problem not open -- you do not have it. DAY counts the one or the other."""
+    put = attention_put(c, data, h.host, h.subject, f"{h.code} {why}")
+    if put.copy is None:
+        day.kept += 1
+        return put.line
+    day.passed += 1
+    if h.problem:
+        st.open = [o for o in st.open if o.problem != h.problem] + [tr.Open(h.problem, put.copy.name, int(time.time()))]
+    mark_read(p)
+    return put.line
 
 
 def triage_recovered(c: Config, st: TriageState, problem: str) -> int:
@@ -11517,8 +11622,8 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str, now
     """A warning: filed into WARN_FOLDER (a failure there is deliver's
     temporary failure), handed to WARN_IN unless it is a pair's recovery or a
     proven --prio warning -- taken: read, and that is all -- else judged;
-    whatever goes wrong after the filing, the mail is copied into PASS_FOLDER
-    -- doubt means it needs you."""
+    whatever goes wrong after the filing, the mail needs you (attention_put)
+    -- doubt means it does."""
     md = maildir_of(c)
     try:
         p = maildir_put(md / c.get("triage", "WARN_FOLDER"), data, mid)
@@ -11537,10 +11642,7 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str, now
     if not (proven and prio_hdr) and (pair is None or pair[0] != "recovery") and (taken := warn_in(c, data, mid, account)):
         mark_read(p)
         line = log_line(host, subj, f"TAKEN {taken}")
-        try:
-            triage_log(c, line)
-        except OSError as e:
-            deliver_log(c, account, mid, f"triage log not written: {e}")
+        triage_log_said(c, line, mid, account)
         return f"triage: {line}"
     now = int(time.time()) if now is None else now
     w = tr.WarnMail(p.name, host, subj, proven, now, prio_hdr)
@@ -11555,6 +11657,7 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str, now
             day_str = time.strftime("%Y-%m-%d", time.localtime(now))
             d = st.day(day_str)
             d.n += 1
+            passed = ""  # a PASS's line, which attention_put logged
             if v.kind == "ACK":
                 d.ack += 1
                 mark_read(p)
@@ -11586,32 +11689,28 @@ def triage_deliver(c: Config, out: Out, data: bytes, mid: str, account: str, now
                 d.hold += 1
                 st.held.append(tr.Held(p.name, host, subj, v.code, now, v.until, v.problem))
             else:
-                d.passed += 1
-                out_data = mark_important(data) if v.code == "R009" else data
-                triage_passed(c, st, out_data, f"X-My-Mail-Triage: PASS {v.code} {v.reason}", v.problem, now)
-                mark_read(p)
+                passed = triage_passed(c, st, d, p, mark_important(data) if v.code == "R009" else data,
+                                       tr.Held(p.name, host, subj, v.code, now, now, v.problem), v.reason)
                 if v.code == "R009":
                     snd = tr.warn_sender(host, subj)
                     ps = st.prio.setdefault(snd, PrioState())
                     ps.passed = [t for t in ps.passed if now - t < settings.prio_window] + [now]
-            line = decision_line(w, v, st.held)
+            line = passed or decision_line(w, v, st.held)
             st.held = [h for h in st.held if h.key not in v.acks]
             triage_save(sd / "triage.json", st)
             triage_write_status(c, st)
+            if not passed:
+                triage_log_said(c, line, mid, account)
     except Exception as e:  # a failing triage must not keep a warning from you
         why = f"triage failed: {type(e).__name__}: {e}"
         pf = c.get("triage", "PASS_FOLDER")
         try:
-            attention_put(c, with_header(data, f"X-My-Mail-Triage: PASS {why}"))
+            put = attention_put(c, data, host, subj, why)
         except (OSError, Err) as e2:
             raise Err("041", f"deliver: {why}, and the copy into {pf} failed too: "
                              f"{'ERROR ' + e2.code + ': ' if isinstance(e2, Err) else ''}{e2}", EX_TEMPFAIL) from e2
-        deliver_log(c, account, mid, f"{why} -- the warning is in {pf}")
-        line = log_line(host, subj, f"PASS {why}")
-    try:
-        triage_log(c, line)
-    except OSError as e:
-        deliver_log(c, account, mid, f"triage log not written: {e}")
+        deliver_log(c, account, mid, f"{why} -- the warning is in {pf if put.copy else c.get('triage', 'WARN_FOLDER')}")
+        line = put.line
     return f"triage: {line}"
 
 
@@ -11634,7 +11733,7 @@ def day_verdict(c: Config, day: str, d: TriageDay, now: float, since: int) -> st
         time.localtime(now).tm_hour < int(c.get("triage", "HEARTBEAT_DEADLINE"))
     v = ("WAIT" if d.hold or (missing and before) else "PARTIAL" if missing and not watched(c, day, since)
          else ("MISSING " + " ".join(missing)) if missing else "OK")
-    if v == "OK" and missing or d.ack + d.hold + d.passed != d.n:
+    if v == "OK" and missing or d.ack + d.hold + d.passed + d.kept != d.n:
         raise Err("042", f"triage {day}: the verdict {v} contradicts its cells ({d}) -- not printed")
     return v
 
@@ -11642,11 +11741,11 @@ def day_verdict(c: Config, day: str, d: TriageDay, now: float, since: int) -> st
 def triage_table(c: Config, st: TriageState, now: float) -> str:
     hosts = c.words("triage", "HEARTBEAT_HOSTS")
     budget = int(c.get("triage", "PASS_BUDGET"))
-    rows = [f"{'DAY':<11} {'VERDICT':<14} " + "".join(f"{h:<6} " for h in hosts) + "ack hold pass/budget  LAST RUN"]
+    rows = [f"{'DAY':<11} {'VERDICT':<14} " + "".join(f"{h:<6} " for h in hosts) + "ack hold kept pass/budget  LAST RUN"]
     for day in sorted(st.days, reverse=True):
         d = st.days[day]
         cells = "".join(f"{d.hb.get(h, '--'):<6} " for h in hosts)
-        rows.append(f"{day:<11} {day_verdict(c, day, d, now, st.since):<14} {cells}{d.ack:>3} {d.hold:>4} "
+        rows.append(f"{day:<11} {day_verdict(c, day, d, now, st.since):<14} {cells}{d.ack:>3} {d.hold:>4} {d.kept:>4} "
                     f"{f'{d.passed}/{budget}':>11}  {d.last}")
     return "\n".join(rows) + "\n"
 
@@ -11656,7 +11755,7 @@ def triage_write_status(c: Config, st: TriageState) -> None:
 
 
 def cmd_triage(c: Config, out: Out, args: list[str]) -> int:
-    """'triage': the job -- held warnings released at their deadline, the
+    """'triage': the job -- held warnings need you at their deadline, the
     day's missing heartbeats alerted once after HEARTBEAT_DEADLINE, the day
     file rewritten. 'triage status': the day file, newest first."""
     sd = user_path(c, "triage", "TRIAGE_STATE")
@@ -11675,15 +11774,18 @@ def cmd_triage(c: Config, out: Out, args: list[str]) -> int:
         st = triage_load(sd / "triage.json")
         for h in [h for h in st.held if h.until <= now]:
             hd = st.day(time.strftime("%Y-%m-%d", time.localtime(h.since)))
-            hd.hold, hd.passed = hd.hold - 1, hd.passed + 1
-            why = f"no counterpart within {age(h.until - h.since)}"
+            hd.hold -= 1
             p = in_folder(wf, h.key)
-            if p is not None:
-                triage_passed(c, st, p.read_bytes(), f"X-My-Mail-Triage: PASS {h.code} {why}", h.problem, now)
-                mark_read(p)
-            triage_log(c, log_line(h.host, h.subject, f"PASS {h.code} {why}"
-                                   + ("" if p is not None else " (gone from the warn folder)")))
-            out.msg(f"triage: released {h.host} '{h.subject}' -> {c.get('triage', 'PASS_FOLDER')}")
+            if p is None:  # removed by hand: nothing left to give you
+                hd.ack += 1
+                triage_log(c, log_line(h.host, h.subject, f"ACK  {h.code} gone from {c.get('triage', 'WARN_FOLDER')}"))
+                out.msg(f"triage: {h.host} '{h.subject}' is gone from {c.get('triage', 'WARN_FOLDER')} -- hold ended")
+                continue
+            kept = hd.kept
+            triage_passed(c, st, hd, p, p.read_bytes(), h, f"no counterpart within {age(h.until - h.since)}")
+            out.msg(f"triage: released {h.host} '{h.subject}' -> "
+                    + (c.get("triage", "PASS_FOLDER") if hd.kept == kept
+                       else f"{c.get('triage', 'WARN_FOLDER')}, unread (over PASS_BUDGET)"))
         st.held = [h for h in st.held if h.until > now]
         for snd, ps in list(st.prio.items()):
             if prio_maybe_alert(c, snd, ps, now, force_due=True):
@@ -11697,8 +11799,8 @@ def cmd_triage(c: Config, out: Out, args: list[str]) -> int:
                 none = len(missing) == len(hosts)
                 attention_alert(c, "my-mail triage: no heartbeat today from " + ("any host" if none else ", ".join(missing)),
                              (f"No heartbeat at all by {c.get('triage', 'HEARTBEAT_DEADLINE')}:00 -- getmail may be down."
-                              if none else f"Heartbeats expected from: {', '.join(hosts)}."), "triage's own alert")
-                triage_log(c, log_line("-", "missing heartbeats: " + " ".join(missing), "PASS triage"))
+                              if none else f"Heartbeats expected from: {', '.join(hosts)}."), "triage's own alert",
+                                logged="missing heartbeats: " + " ".join(missing))
                 out.msg(f"triage: missing heartbeats alerted: {' '.join(missing)}")
             d.alerted = True
         d.last = hm()
@@ -18821,8 +18923,8 @@ def t_triage(w: World, check: Checks) -> None:
     r = w.run("triage", "status")
     o = r.stdout.decode()
     day = today()
-    check("triage status: today's row -- hub's heartbeat time, laptop '--', the counts, ack+hold+pass = the day's mails",
-          r.returncode == 0 and re.search(rf"(?m)^{day} +\S+.* \d\d:\d\d +-- +3 +0 +2/5  \d\d:\d\d$", o) is not None)
+    check("triage status: today's row -- hub's heartbeat time, laptop '--', the counts, ack+hold+kept+pass = the day's mails",
+          r.returncode == 0 and re.search(rf"(?m)^{day} +\S+.* \d\d:\d\d +-- +3 +0 +0 +2/5  \d\d:\d\d$", o) is not None)
     w.run("deliver", "--account", "mbox", stdin=warning("laptop", "[heartbeat]", queued="2026-01-02"))
     o = w.run("triage", "status").stdout.decode()
     check("triage: a heartbeat queued another day counts for THAT day, as 'late' (a day before triage began: PARTIAL)",
@@ -18908,9 +19010,9 @@ def t_triage_budget(w: World, check: Checks) -> None:
     check("triage row: the sender is host and first word -- 'hub: upload' is 'hub upload', '[aide]' is 'vps aide', "
           "triage's own alert is 'triage'",
           [logged_pass(x) for x in (TRIAGE_LOG_REAL.splitlines()[4], TRIAGE_LOG_REAL.splitlines()[2])]
-          == [("2026-12-05", "hub upload"), ("2026-12-05", "vps aide")]
+          == [LoggedPass("2026-12-05", "hub upload", False), LoggedPass("2026-12-05", "vps aide", False)]
           and logged_pass("2026-12-06 10:00:00  " + log_line("-", "missing heartbeats: laptop", "PASS triage"))
-          == ("2026-12-06", "triage"))
+          == LoggedPass("2026-12-06", "triage", False))
     # PASS entries through the 2026-12-19 12:04 report, with host names replaced and subjects abbreviated.
     passes = (
         ("18 00:17:38", "host", "my-ai:"),
@@ -18936,6 +19038,88 @@ def t_triage_budget(w: World, check: Checks) -> None:
     check(f"triage row: 2026-12-19 at 12:04, yesterday's senders explain yesterday's WARN [{p.level}: {p.text}]",
           p.level == "WARN" and p.text.startswith("today 4/5, yesterday 10/5 into Mine [")
           and p.text.endswith("most: host my-ai 7, host cellar 2, relay aide 1"))
+
+
+def t_triage_budget_cap(w: World, check: Checks) -> None:
+    """The mailbox host, 2026-12-30 17:58: `my-mail status` said 'today 7/5,
+    yesterday 15/5 into Mine' -- seven warnings no rule knew, each copied."""
+    t, day = w.t, today()
+    (t / "arch").mkdir()
+    (t / "tl").mkdir(exist_ok=True)
+    lf = t / "tl" / "triage.log"
+    lf.write_text("".join(f"2026-12-29 0{i}:00:00  {log_line('hub', f'tool-{i}: failed', 'PASS R999 no rule')}\n"
+                          for i in range(9)))  # another day's: no part of today's budget
+    w.add_conf(f"[relay]\nDKIM_DOMAIN = site.test\n[warn]\nHEARTBEAT_HOUR = 0\nLOCAL_MAILBOX_HOSTS = {hostname_short()}\n"
+               "[triage]\nHEARTBEAT_DEADLINE = 0")
+
+    def subjects(d: str) -> list[str]:
+        return [str(email.message_from_bytes(x.read_bytes())["Subject"]) for x in w.files(d)]
+
+    def state() -> str:  # Mine / unread in .warn / today's PASS and KEPT lines
+        log = [x for x in map(logged_pass, w.read("tl/triage.log").splitlines()) if x is not None and x.day == day]
+        return (f"{len(w.files('md/.Mine/new'))}/{len(w.files('md/.warn/new'))}/"
+                f"{sum(not x.kept for x in log)}/{sum(x.kept for x in log)}")
+    real = [("relay", "[cert-alert] a certificate ends in 9 days"), ("hub", "my-ai: a session stopped"),
+            ("relay", "[cert-alert] a certificate ends in 8 days on two names"), ("hub", "my-ai: a job is stuck"),
+            ("hub", "my-ai: a plan is used up"), ("hub", "my-ai: a login ended"), ("hub", "my-ai: a queue waits")]
+    w.run("deliver", "--account", "mbox", stdin=warning("laptop", "pdns unreachable since 10:00 [ssh rc 255]"))  # held
+    for host, subject in real:
+        r = w.run("deliver", "--account", "mbox", stdin=warning(host, subject))
+        if r.returncode or r.stderr:
+            check(f"triage cap: deliver of '{subject}' [rc {r.returncode}: {r.stderr!r}]", False)
+    unread = subjects("md/.warn/new")
+    check(f"triage cap: seven warnings that need you in a day -- five in Mine, the sixth and seventh stay unread in .warn, "
+          f"logged KEPT; another day's nine count nothing [Mine/unread/PASS/KEPT {state()}]",
+          state() == "5/3/5/2" and all(f"[{h}] {s}" in unread for h, s in real[5:])
+          and "KEPT R999 no rule (over PASS_BUDGET 5/5)" in w.read("tl/triage.log"))
+    st = t / "ts" / "triage.json"
+    check("triage cap: a kept warning is no open problem -- you do not have it, so its repeat is no R007",
+          "a job is stuck" in st.read_text() and "a login ended" not in st.read_text())
+    st.write_text(re.sub(r'"until": \d+', '"until": 1', st.read_text()))  # the hold's deadline: passed
+    o = w.run("triage").stdout.decode()
+    st.write_text(re.sub(r'"since": \d+', f'"since": {int(time.time()) - 2 * 86400}', st.read_text()))  # watching since then
+    w.run("-Q", "triage")
+    alert = [s for s in subjects("md/.warn/new") if "no heartbeat today" in s]
+    check(f"triage cap: the job shares the budget -- a hold at its deadline and the missing-heartbeat alert stay unread in "
+          f".warn [{state()}, {o!r}]", state() == "5/4/5/4" and len(alert) == 1 and "-> .warn, unread (over PASS_BUDGET)" in o
+          and re.search(r"-      missing heartbeats: .* KEPT ", w.read("tl/triage.log")) is not None)
+    prio = with_header(warning("laptop", "tool-a: first"), "X-My-Warn-Prio: 1")
+    w.run("deliver", "--account", "mbox", stdin=prio)
+    check(f"triage cap: a --prio warning too [{state()}]", state() == "5/5/5/5")
+    w.run("deliver", "--account", "mbox", stdin=with_header(warning("laptop", "tool-a: second"), "X-My-Warn-Prio: 1"))
+    w.run("-Q", "triage")
+    check(f"triage cap: ...and its broken-sender alert [{state()}]", state() == "5/6/5/6"
+          and any("broken --prio sender laptop tool-a" in s for s in subjects("md/.warn/new")))
+    c = load_config(str(w.conf))
+    send_alerts(c, Out(quiet=True), [Alert("relay", "FAIL", "my-mail: relay FAIL -- no answer", "b")])
+    check(f"triage cap: ...and watch's own copy of a FAIL [{state()}]", state() == "5/7/5/7"
+          and any("my-mail: relay FAIL" in s for s in subjects("md/.warn/new")))
+    p = triage_row(Look(c, Out(quiet=True), int(time.time()), 0, {}))
+    check(f"triage cap: status says what was kept and where, WARN [{p.level}: {p.text}]", p.level == "WARN"
+          and p.text.startswith("today 5/5 (+7 kept), yesterday ") and "kept unread in .warn; most: hub my-ai 5" in p.text)
+    o = w.run("triage", "status").stdout.decode()
+    check("triage cap: triage status counts the kept apart -- ack 1, hold 0, kept 4, pass 5 [" + o.splitlines()[1] + "]",
+          re.search(rf"(?m)^{day} .* 1 +0 +4 +5/5  \d\d:\d\d$", o) is not None)
+    good = st.read_text()
+    st.write_text("{not json")
+    w.run("deliver", "--account", "mbox", stdin=warning("hub", "disk full"))
+    check(f"triage cap: a failing triage's warning too, and deliver.log names the folder it is in [{state()}]",
+          state() == "5/8/5/8" and "the warning is in .warn" in w.read("dl/deliver.log"))
+    st.write_text(re.sub(r'("held": )\[\]', rf'\1[{{"key": "gone", "host": "hub", "subject": "x", "code": "R004", '
+                         rf'"since": {int(time.time())}, "until": 1, "problem": "p"}}]', good))
+    st.write_text(re.sub(r'("hold": )0', r"\g<1>1", re.sub(r'("n": )(\d+)', lambda m: f"{m[1]}{int(m[2]) + 1}", st.read_text())))
+    r = w.run("-Q", "triage")
+    check(f"triage cap: a hold whose mail is gone from .warn is no mail into Mine -- ACK, no PASS line "
+          f"[rc {r.returncode}, {state()}]", r.returncode == 0 and state() == "5/8/5/8"
+          and "ACK  R004 gone from .warn" in w.read("tl/triage.log"))
+    lf.chmod(0o400)
+    try:
+        r = w.run("deliver", "--account", "mbox", stdin=warning("hub", "RAID degraded"))
+    finally:
+        lf.chmod(0o600)
+    check(f"triage cap: TRIAGE_LOG not writable, the count unknown -- into Mine, said in deliver.log, nothing on stderr "
+          f"[rc {r.returncode}, {state()}]", r.returncode == 0 and not r.stderr and state() == "6/8/5/8"
+          and "PASS_BUDGET not checked: PermissionError" in w.read("dl/deliver.log"))
 
 
 def t_triage_pairs(w: World, check: Checks) -> None:
@@ -31322,7 +31506,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
                 "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
                 "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",
-                "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
+                "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_budget_cap", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
                 "rules_tested", "mailbox_kinds", "mailbox_id", "mailbox_merge", "mailbox_merge_refused",
                 "mailbox_merge_mbox", "mbox_from_lines", "mailbox_merge_interrupt", "mailbox_convert", "mailbox_duplicates",
                 "mailbox_diff", "mailbox_cli", "mailbox_merge_many", "mailbox_merge_archive", "mailbox_merge_plus",
@@ -31656,13 +31840,15 @@ Everyday:
                       warning is kept, read, in [triage] WARN_FOLDER (.warn);
                       triage copies into PASS_FOLDER (Mine) only the last
                       resort: an action only you can take, after the sender
-                      did all it could -- at most PASS_BUDGET a day. Never
+                      did all it could -- at most PASS_BUDGET a day, the
+                      next ones stay unread in WARN_FOLDER. Never
                       send a report, a pace or a "still fine": show it when
                       asked
   warn -t            read a whole mail from stdin (Subject:, To:, From:, body)
   warn --prio ...    ask for straight delivery into PASS_FOLDER (Mine) at once,
                      marked important (Importance: high, X-Priority: 1) -- at
-                     most [triage] PRIO_MAX per sender within PRIO_WINDOW;
+                     most [triage] PRIO_MAX per sender within PRIO_WINDOW, and
+                     within the day's PASS_BUDGET (over it: unread in .warn);
                      excess or repeats stay read in WARN_FOLDER and one alert
                      names the broken sender and how many were held
   warn --must-send ...   the same, but exit 75 when it could only be queued
@@ -31722,7 +31908,8 @@ Everyday:
                       deadline, missing heartbeats alerted after
                       HEARTBEAT_DEADLINE
   triage status       the days: whose heartbeat arrived, the verdicts, the
-                      mails into PASS_FOLDER against PASS_BUDGET
+                      mails into PASS_FOLDER against PASS_BUDGET, those
+                      kept unread in WARN_FOLDER over it
   archive flush       MAILBOX HOST, as LOCAL_USER, the job: the archive copies
                       deliver queued in ARCHIVE_QUEUE (the archive not there,
                       or refused) written into ARCHIVE, oldest first; nothing

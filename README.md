@@ -306,7 +306,10 @@ alone.
 - `[triage] PASS_FOLDER` (`Mine`, a folder name as `mailbox put` takes it,
   made and subscribed when missing) is the last resort: a warning naming an
   action only you can take, after its tool did everything it could itself.
-  At most `[triage] PASS_BUDGET` (5) a day. Each mail written there --
+  At most `[triage] PASS_BUDGET` (5) a day, whatever writes them: a warning,
+  a `--prio` one, a test mail, my-mail's own alerts, watch's copy of a FAIL.
+  The sixth that day stays unread in `.warn` (`KEPT`), and is not moved to
+  `Mine` the next day. Each mail written there --
   a warning's copy, my-mail's own alert -- is stamped as `mailbox put`
   stamps (`My-Mail-ID`, `My-Mail-Sum`; deliver's `My-Mail-Account` kept).
 - A report, a pace, a summary or a "still fine" is never mailed: it is shown
@@ -330,8 +333,11 @@ judge it -- the first that answers decides:
 | `ACK`  | a rule proves it harmless, or you have it already | read in `.warn` |
 | `HOLD` | it waits for its recovery until a deadline | unread in `.warn`; at the deadline -> `PASS` |
 | `PASS` | it needs you | read in `.warn`, a copy in `Mine`: `X-My-Mail-Triage: PASS <code> <reason>` |
+| `KEPT` | it needs you, and today's `PASS_BUDGET` is used up | unread in `.warn`; its problem not open, so the same again is judged anew |
 
-Unread in `.warn` means held. No rule, a rule that fails, an unreadable
+Unread in `.warn` means held or kept. The budget is counted from
+`TRIAGE_LOG`'s `PASS` lines of the day; a log that cannot be read or written
+lets the mail into `Mine`, said in `DELIVER_LOG`. No rule, a rule that fails, an unreadable
 state, an unproven sender: `PASS`.
 A warning's origin is proven by the receiving server's own (topmost)
 `Authentication-Results:` -- its id `AUTHSERV_ID`, `dkim=pass` for
@@ -343,7 +349,7 @@ the mailbox host's.
 | R001 | origin not proven | PASS |
 | R002 | `[<host>] [heartbeat]`, the host in `HEARTBEAT_HOSTS` | ACK; counted for the day it was queued |
 | R003 | a heartbeat from a host not in `HEARTBEAT_HOSTS` | PASS |
-| R006 | a test mail | PASS, every one (it must be seen to arrive) |
+| R006 | a test mail | PASS, every one (it must be seen to arrive), within `PASS_BUDGET` |
 | R009 | a proven `--prio` mail (`X-My-Warn-Prio: 1`) | PASS at once (marked important) up to `PRIO_MAX` per sender in `PRIO_WINDOW` and not an open repeat; else ACK (kept in `WARN_FOLDER`, one broken-sender alert) |
 | R008 | a state documented: dnf-automatic's `update report`, aide's `now in the baseline` | ACK |
 | R005 | a pair's RECOVERY (below), from the same sender | ACK; its problem, held: ACK too; passed: its copy in `Mine` marked read |
@@ -368,29 +374,30 @@ Teaching triage something is a new rule in `triage_rules.py` plus its test
 (`my-mail --run-tests R005`; a guard fails a rule without one), released
 through the suite like any code. The job `my-mail triage` (every
 `TRIAGE_INTERVAL`, as `LOCAL_USER`, installed by `--install-mailhost`)
-releases held warnings at their deadline into `Mine` and, after `HEARTBEAT_DEADLINE`,
+releases held warnings at their deadline into `Mine` (one gone from `.warn`:
+its hold just ends) and, after `HEARTBEAT_DEADLINE`,
 writes one alert into `Mine` naming the hosts with no heartbeat that day
 ("any host": getmail may be down) -- straight into the maildir, past
 postfix and the relay. `my-mail triage status` shows the days:
 
-    DAY         VERDICT        hub    laptop vps    ack hold pass/budget  LAST RUN
-    2026-10-31  WAIT           09:00  --     09:01    3    1         0/5  10:05
-    2026-10-29  MISSING laptop 09:00  --     09:00    4    0         2/5  23:55
+    DAY         VERDICT        hub    laptop vps    ack hold kept pass/budget  LAST RUN
+    2026-10-31  WAIT           09:00  --     09:01    3    1    0         0/5  10:05
+    2026-10-29  MISSING laptop 09:00  --     09:00    4    0    3         5/5  23:55
 
 A host cell is when its heartbeat arrived (`late`: queued that day, arrived
 later); the verdict is derived from the cells, and one they contradict is
 refused. `PARTIAL`: triage began after that day's `HEARTBEAT_HOUR`, so it
 cannot know whose heartbeat came -- nothing missing is alerted for it. Every decision is one line in `TRIAGE_LOG`.
 
-`my-mail status`'s `triage` row counts the `PASS` lines of `TRIAGE_LOG`,
+`my-mail status`'s `triage` row counts the `PASS` and `KEPT` lines of `TRIAGE_LOG`,
 today and yesterday, by the day the mail reached `Mine` (a held warning
 released after midnight counts there; `triage status` counts it for the day
-it arrived). Either day over `PASS_BUDGET` WARNs, ranking the three senders
-with the most passes on the days that exceeded the budget. A sender is
+it arrived). A day with mails kept over `PASS_BUDGET` WARNs, ranking the three
+senders with the most passed and kept on such days. A sender is
 identified by the host and the subject's first word.
 
-    triage WARN today 4/5, yesterday 10/5 into Mine [.../triage.log]
-      -- over PASS_BUDGET; most: host my-ai 7, host cellar 2, relay aide 1
+    triage WARN today 4/5, yesterday 5/5 (+5 kept) into Mine [.../triage.log]
+      -- over PASS_BUDGET, kept unread in .warn; most: host my-ai 7, host cellar 2, relay aide 1
 
 The fix is in those senders: a rule that ACKs what is harmless, or the tool
 not sending it -- never a digest mail.
@@ -581,7 +588,8 @@ these rules are their damping; a run that breaks warns about itself under the
 flood guard, one subject, so a fault on every run is one mail. On the mailbox
 host a FAIL goes through the relay only (`X-My-Warn-Via: relay`, kept on
 every retry, holding back only other such mails while the relay is down) AND
-straight into `[triage] PASS_FOLDER`, given to `LOCAL_USER`: the broken path never carries
+straight into `[triage] PASS_FOLDER` (over `PASS_BUDGET`: unread in
+`WARN_FOLDER`), given to `LOCAL_USER`: the broken path never carries
 the only copy. Its state is one file per host, `WATCH_STATE` (0640, group
 `STATE_GROUP`), written before anything is sent; `status` as a user shows the
 rows only root can judge from it, with their time (`[watch 14:02]`). The
@@ -626,7 +634,7 @@ fails is a WARNING, which the `jobs` row shows.
 | `dns` | the mailbox host | an account's server (from getmail's rc files) does not resolve |
 | `space` | the mailbox host | the maildir's or the archive's volume over `SPACE_WARN` % (WARN) / `SPACE_FAIL` % (FAIL); WARN: the archive queue waiting longer than `QUEUE_WARN` while the archive is there |
 | `logs` | the mailbox host | a mail log grew in a day more than `LOG_GROWTH` x its mean of the last 7 days, and more than 1 MB (WARN; learning while fewer than 3 days are known); `--install-mailhost` has newsyslog rotate them |
-| `triage` | nobody (shown) | today or yesterday more mails into `Mine` than `[triage] PASS_BUDGET` (WARN, naming the senders that passed most -- TRIAGE) |
+| `triage` | nobody (shown) | today or yesterday more mails needed you than `[triage] PASS_BUDGET` (WARN, naming the senders with most -- TRIAGE) |
 | `copy-consumer` | the mailbox host | when `[mailhost] COPY_FROM` and `COPY_TO_FOLDER` are both set: `.scan-until` in `COPY_TO_FOLDER` (read as `LOCAL_USER` via `as_user`, private regular file, at most 64 bytes, no symlinks) is missing, invalid or expired (observer stopped completing scans) |
 
 With no relay transport (`REMOTE_ACCESS` empty), relay, heartbeats,
