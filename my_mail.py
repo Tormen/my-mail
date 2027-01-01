@@ -18861,6 +18861,7 @@ def t_copy_consumer(w: World, check: Checks) -> None:
     pr = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, check=False, timeout=60)
     res: list[object] = json.loads(pr.stdout or b"[]") if pr.returncode == 0 else []
     seen = [json.loads(x) for x in calls.read_text().splitlines()] if calls.is_file() else []
+    rows = [cast("list[object]", x) for x in res[:3] if isinstance(x, list)]
     pw = pwd.getpwuid(os.getuid())
     check(f"copy_consumer as_user privileged check: forks and drops setgroups->setgid->setuid as LOCAL_USER "
           f"for ok/expired/symlink [{pr.returncode} {[x[0] for x in seen]} {res[:3]}]",
@@ -18869,9 +18870,10 @@ def t_copy_consumer(w: World, check: Checks) -> None:
           and all(x[1] == pw.pw_gid for x in seen if x[0] == "setgid")
           and all(x[1] == pw.pw_uid for x in seen if x[0] == "setuid")
           and all(pw.pw_gid in x[1] for x in seen if x[0] == "setgroups")
-          and isinstance(res[0], list) and res[0][0] == "ok" and "valid until" in str(res[0][1])
-          and isinstance(res[1], list) and res[1][0] == "FAIL" and "overdue" in str(res[1][1])
-          and isinstance(res[2], list) and res[2][0] == "FAIL" and "symlink" in str(res[2][1]))
+          and len(rows) == 3
+          and rows[0][0] == "ok" and "valid until" in str(rows[0][1])
+          and rows[1][0] == "FAIL" and "overdue" in str(rows[1][1])
+          and rows[2][0] == "FAIL" and "symlink" in str(rows[2][1]))
     check(f"copy_consumer non-root other user: raises CannotCheck [{res[3:]!r}]",
           len(res) == 4 and isinstance(res[3], str) and "needs root" in res[3])
 
@@ -24905,7 +24907,8 @@ def t_index_resolve(w: World, check: Checks) -> None:
     bills_all = res_j.get("bills_all", [])
     bills_inbox = res_j.get("bills_inbox", [])
     head_swap = res_j.get("head_raw_swap", [])
-    bi_files = bills_inbox[2] if len(bills_inbox) >= 3 and isinstance(bills_inbox[2], list) else []
+    bi_entry = bills_inbox[2] if len(bills_inbox) >= 3 else None
+    bi_files = cast("list[object]", bi_entry) if isinstance(bi_entry, list) else []
     check(f"Task J race (new/ -> cur/ between cur/ and new/ listing): save bbcc --mail gives ERROR 062, rc 2, "
           f"destination empty [{pr.returncode} {j_save} {pr.stderr.decode()[-300:]!r}]",
           pr.returncode == 0 and len(j_save) == 4
@@ -24985,7 +24988,7 @@ def t_index_resolve(w: World, check: Checks) -> None:
     rres: dict[str, object] = json.loads(rpr.stdout or b"{}") if rpr.returncode == 0 else {}
     def rlist(key: str) -> list[object]:
         v = rres.get(key)
-        return v if isinstance(v, list) else []
+        return cast("list[object]", v) if isinstance(v, list) else []
     rcalls: list[list[object]] = [c for c in rlist("calls") if isinstance(c, list)]
     pw = pwd.getpwuid(os.getuid())
     f_r, s_r, sv_r, sv_files = rlist("find"), rlist("show"), rlist("save"), rlist("saved")
@@ -25250,7 +25253,7 @@ def t_index_bad_mail(w: World, check: Checks) -> None:
     )
     pr = subprocess.run([sys.executable, "-I", "-S", "-c", probe], capture_output=True, text=True, check=False,
                         timeout=60)
-    data = json.loads(pr.stdout) if pr.returncode == 0 and pr.stdout.strip() else {}
+    data: dict[str, int] = json.loads(pr.stdout) if pr.returncode == 0 and pr.stdout.strip() else {}
     check(f"index_sync: one bad mail warns, indexes raw text, never stops others, and second sync is stable "
           f"[rc {pr.returncode}, {data}, err={pr.stderr.strip()!r}]",
           pr.returncode == 0 and data == {"r1": 2, "b1": 0, "r2": 0, "bad": 1, "good": 1}
