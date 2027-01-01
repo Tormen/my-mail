@@ -617,7 +617,7 @@ fails is a WARNING, which the `jobs` row shows.
 | `handler` | the mailbox host | the relay's copy line: slot mail's handler at another build than root's jobs' copy, or root's jobs running the handler itself (FAIL, both versions); no copy recorded, or a record with no copy line (WARN) |
 | `relay-postfix` | the relay | mail deferred longer than `DEFER_WARN` (`postqueue -j`; `accept` exits 0 once postfix has it); mail bounced since the last watch (`JOURNALCTL -u postfix`) |
 | `fetch` | the mailbox host | getmail's last run older than `FETCH_MAX_AGE`; an account not fetched in getmail's last 2 runs (the last may still be going; judged once getmail.out holds 2 runs): no `retrieved` line, or `0 retrieved, 0 skipped` while `GETMAIL_ERR`, written within `FETCH_MAX_AGE` of the last run, names it; WARN: an rc file that differs from what `--install-mailhost` writes from `[account:*]` (as a user who cannot read them, watch's verdict) |
-| `fetch log` | the mailbox host | since the last watch: a getmail `Delivery error` naming no message, a refetch loop (a message failing again, or delivered twice; one deferred and delivered on getmail's next run is ok); WARN: an account retrieving more than `FETCH_MAX_BATCH` in one run, a `Retrieval error` or `Filter error` in `GETMAIL_ERR`, the MDA's error lines in `MDA_LOG` (procmail's own; dovecot-lda's `: Error:`, `: Fatal:`, `: Panic:` -- none from a delivery whose session logged its mail stored), new `DELIVER_LOG` lines but the `deferred:` ones (mail that stays put off is the `postfix` row's) |
+| `fetch log` | the mailbox host | since the last watch: a getmail `Delivery error` naming no message, a refetch loop (a message failing again, or delivered twice; one deferred and delivered on getmail's next run is ok); WARN: an account retrieving more than `FETCH_MAX_BATCH` in one run, a `Retrieval error` or `Filter error` in `GETMAIL_ERR`, the MDA's error lines in `MDA_LOG` (procmail's own; dovecot-lda's `: Error:`, `: Fatal:`, `: Panic:` -- none from a delivery whose session logged its mail stored), new `DELIVER_LOG` lines except successful duplicate read-mark changes and `deferred:` lines (mail that stays put off is the `postfix` row's) |
 | `duplicates` | the mailbox host | among the files new since the last watch (by the arrival time their name starts with: `deliver` dates a file back), more than `DUP_MAX` copies of one mail (its ID: `My-Mail-ID`, else the `Message-ID`'s hash, else of its date, sender, subject and body -- MAILBOX) in one folder |
 | `maildir` | the mailbox host | procmail's `msg.*` files in a folder's root, where no client shows them; `MAIL_SPOOL` not empty |
 | `postfix` | the mailbox host | a `[postfix]` key differs from `postconf -h`, or the virtual file from `LOCAL_DOMAINS`; `postfix check` fails; mail in the deferred or maildrop queue longer than `DEFER_WARN` (held or active mail is counted apart) |
@@ -896,6 +896,15 @@ nothing leaves the host.
   (My-Mail-ID, Message-ID; Message-IDs alone: by search), never every mail's
   whole header; calls run one at a time, a further one says that it waits. A
   running `merge --restore` holds none up.
+- **`mailbox seen-duplicates [go]`** lists unread copies that have a read
+  twin in the same live Dovecot folder. `go` marks those copies read by UID
+  and logs the count in `DELIVER_LOG`. Dovecot supplies the read marks and
+  cached Message-IDs. The command reads full content only for IDs shared
+  by read and unread copies. It ignores my-mail stamps and getmail's
+  outer transport headers when checking content. `--install-mailhost go`
+  installs the daily 19:00 check. The same check runs for the new copy
+  when `deliver` refetches a mail, after the usual filing, and logs each
+  read-mark change.
 - **`mailbox redate [--since <D>] [go]`** -- on the mailbox host, as
   `LOCAL_USER`: the mails stored later than their provider received them
   (fetched late, before `deliver` kept that time) are listed per folder;
@@ -1726,6 +1735,13 @@ GPL-3.0 -- see `LICENSE`.
 
 What outside sources taught, one entry per source, newest first. A source can change: each entry is what
 it said when it was read.
+
+### 2027-01-01 03:38  #FROM:getmail6 6.22.00 installed getmail and getmailcore/_retrieverbases.py
+
+- Getmail logs `deleted` after POP3 `DELE` succeeds. It sends `QUIT` later.
+  Getmail drops an old UID from its local state when it is absent from the
+  server's message list after the state retention period. If the server
+  later lists that UID again, getmail can retrieve it as new.
 
 ### 2026-12-30 03:05  #FROM:macOS com.apple.postfix.master.plist, master(8), postkick(1), pickup(8) (observed on hub)
 

@@ -3053,7 +3053,7 @@ def fetch_log_row(x: Look) -> Piece:
     dl = user_path(x.c, "mailhost", "DELIVER_LOG")
     # a mail put off and delivered by a retry is no fault; one that stays put off is the `postfix` row's (DEFER_WARN)
     dm = new_errors_part([ln for ln in new_lines(mem, "deliver.log", dl)
-                          if ln.strip() and not DELIVER_DEFERRED.match(ln)], dl.name)
+                          if ln.strip() and not DELIVER_ROUTINE.match(ln)], dl.name)
     parts += [p for p in (em, pm, dm) if p]
     x.mem["fetch log"] = mem
     level: Level = "FAIL" if any(lv == "FAIL" for lv, _ in parts) else "WARN" if parts else "ok"
@@ -3264,7 +3264,8 @@ def jobs_of(c: Config) -> list[Job]:
                  Job(f"{pre}_triage", c.seconds("triage", "TRIAGE_INTERVAL"))]
         for job in (Job(f"{pre}_getmail", c.seconds("mailhost", "FETCH_INTERVAL"), True, GM_FAILED),
                     Job(f"{pre}_archive", c.seconds("mailhost", "ARCHIVE_INTERVAL"), True),
-                    Job(f"{pre}_stamp", c.seconds("mailhost", "STAMP_INTERVAL"), True)):
+                    Job(f"{pre}_stamp", c.seconds("mailhost", "STAMP_INTERVAL"), True),
+                    Job(f"{pre}_seen-duplicates", DAY, True)):
             if (Path(c.get("warn", "LAUNCHD_DAEMON_DIR")) / f"{job.label}.plist").is_file():
                 jobs.append(job)
     for e in c.words("watch", "JOBS_EXTRA"):
@@ -5211,8 +5212,8 @@ def deliver_log(c: Config, account: str, mid: str, text: str) -> None:
         pass  # nowhere left to say it without failing a mail that was delivered
 
 
-# a DELIVER_LOG line of a mail put off: its date, its time, the account, the mail's ID, then the mark
-DELIVER_DEFERRED: Final = re.compile(r"\S+ \S+  \S+ +\S+  deferred: ")
+# Deferred mail is covered by the postfix row. Read marks are successful actions.
+DELIVER_ROUTINE: Final = re.compile(r"\S+ \S+  \S+ +\S+  (?:deferred: |duplicate: marked )")
 
 
 def cmd_deliver(c: Config, out: Out, args: list[str]) -> int:
@@ -5446,24 +5447,44 @@ def deliver_mail(c: Config, out: Out, raw: bytes, account: str) -> None:
     if r.returncode != 0:
         raise Err("021", f"deliver: {mda[0]} failed [rc {r.returncode}]: {why[-200:]}", EX_TEMPFAIL)
     try:
-        out.det(keep_received(c, out, md, data, since))
+        out.det(finish_fetch(c, out, md, data, since, account))
     except Err as e:  # delivered: nothing may fail the fetch now -- getmail would fetch the mail again
         deliver_log(c, account, mail_id(raw), f"received time not kept: ERROR {e.code}: {e.text}")
     except Exception as e:
         deliver_log(c, account, mail_id(raw), f"received time not kept: {type(e).__name__}: {e}")
 
 
-def keep_received(c: Config, out: Out, md: Path, data: bytes, since: float) -> str:
-    """The mail just stored -- every copy a filter filed, found by its
-    My-Mail-ID among the files arrived SINCE -- dated when its provider
-    received it (redate), so a mail fetched late keeps its own received time."""
+def finish_fetch(c: Config, out: Out, md: Path, data: bytes, since: float, account: str) -> str:
+    """Keep the provider's received date, and carry a live twin's read mark to a refetched copy."""
     hosts = fetch_hosts(c)
-    if provider_time(data, hosts) is None:
+    received = provider_time(data, hosts)
+    if received is None and getmail_trace(split_mail(header_of(data))[1]) is None:
         return "received time: the mail's own (no fetch line)"
     mid = mail_id(data)
-    late = [x for name, path in folders_of(md) for x in late_mails(name, new_mail_files(path, since), hosts)
-            if x.mid == mid]
-    n = redate(out, Dove(find_doveadm(c), md, "the mail is delivered, dated when it was stored"), late)
+    arrivals = [(name, path, new_mail_files(path, since)) for name, path in folders_of(md)]
+    late = ([x for name, _, files in arrivals for x in late_mails(name, files, hosts) if x.mid == mid]
+            if received is not None else [])
+    d = Dove(find_doveadm(c), md, "the mail is delivered, dated when it was stored")
+    try:
+        n = redate(out, d, late)
+    finally:
+        # Even when keeping the received date fails, the read-mark check can still succeed.
+        msgid = str(email.message_from_bytes(header_of(data)).get("Message-ID", "")).strip()
+        if msgid:
+            try:
+                for name, path, files in arrivals:
+                    if not files:
+                        continue
+                    targets = {storage_id(f) for f in files}
+                    matches = unread_duplicates(out, d, name, path, msgid, targets)
+                    marked = mark_duplicate_uids(out, d, matches)
+                    if marked:
+                        deliver_log(c, account, mid, f"duplicate: marked {marked} read in {name}")
+            except Exception as e:
+                why = e.text if isinstance(e, Err) else str(e)
+                deliver_log(c, account, mid, f"duplicate check failed: {' '.join(why.split())}")
+    if received is None:
+        return "received time: kept the storage time (no provider date)"
     return f"received time: {n} stored cop(ies) dated by the provider's" if late else "received time: no copy stored late"
 
 
@@ -8326,7 +8347,7 @@ def cmd_put(c: Callable[[], Config], out: Out, args: list[str]) -> int:
     return 0
 
 
-MAILBOX_VERBS: Final = ("merge", "convert", "move", "duplicates", "diff", "put", "seen", "rm", "redate", "stamp", "locate")
+MAILBOX_VERBS: Final = ("merge", "convert", "move", "duplicates", "diff", "put", "seen", "seen-duplicates", "rm", "redate", "stamp", "locate")
 _stop_notes: Final = {
     "merge": "each mail is copied whole or not at all; run it again to go on -- nothing is doubled",
     "convert": "the half-written target was removed, the source is untouched",
@@ -8335,6 +8356,7 @@ _stop_notes: Final = {
     "diff": "what was moved to the Trash stays there; run it again to go on",
     "put": "the mail is stored whole or not at all; run it again -- nothing is doubled",
     "seen": "run it again to mark the remaining mails read",
+    "seen-duplicates": "run it again to mark the remaining duplicates read",
     "rm": "mails already moved remain in Trash; run it again to go on",
     "redate": "run it again to go on -- a mail already dated is not changed again",
     "stamp": "run it again to go on -- a mail stamped is not listed again, a copy written before the stop is "
@@ -8370,6 +8392,8 @@ def cmd_mailbox(c: Callable[[], Config], out: Out, args: list[str]) -> int:
         return cmd_put(c, out, rest)
     if sub in ("seen", "rm"):
         return cmd_mailbox_change(c, out, sub, rest)
+    if sub == "seen-duplicates":
+        return cmd_seen_duplicates(c, out, rest)
     if sub == "redate":
         return cmd_mailbox_redate(c, out, rest)
     if sub == "stamp":
@@ -9425,6 +9449,144 @@ def mailbox_owner(conf: Config, verb: str) -> None:
     user, me = conf.get("mailhost", "LOCAL_USER"), pwd.getpwuid(os.geteuid()).pw_name
     if me != user:
         raise Err("288", f"mailbox {verb}: run it as LOCAL_USER {user}, not as {me}", 2)
+
+
+GETMAIL_RECEIVED: Final = re.compile(rb"\bwith POP3(?:-SSL)? getmail6? msgid:", re.I)
+
+
+def getmail_trace(header: list[bytes]) -> tuple[int, int] | None:
+    """The outer getmail Received field and the Delivered-To it added immediately above it."""
+    for i, line in enumerate(header):
+        if line.startswith((b" ", b"\t")) or header_name(line).lower() != "received":
+            continue
+        end = i + 1
+        while end < len(header) and header[end].startswith((b" ", b"\t")):
+            end += 1
+        if not GETMAIL_RECEIVED.search(b" ".join(b" ".join(header[i:end]).split())):
+            break
+        previous = i - 1
+        while previous >= 0 and header[previous].startswith((b" ", b"\t")):
+            previous -= 1
+        if previous >= 0 and header_name(header[previous]).lower() == "delivered-to":
+            i = previous
+        return i, end
+    return None
+
+
+def duplicate_content(raw: bytes) -> bytes:
+    """Fingerprint live mail, keeping every content byte and all but my-mail's stamps and getmail's outer trace."""
+    _, header, body = split_mail(raw)
+    header = without(header, STAMPS)
+    if trace := getmail_trace(header):
+        del header[trace[0]:trace[1]]
+    return hashlib.sha256(b"\n".join(header) + b"\n\n" + body).digest()
+
+
+def unread_duplicates(out: Out, d: Dove, name: str, folder: Path, msgid: str = "",
+                      targets: set[str] | None = None) -> dict[str, list[str]]:
+    """Unread copies with a read twin in NAME. Only mixed read/unread Message-IDs need their file contents.
+    Delivery can limit the unread candidates to TARGETS, the storage IDs that just arrived."""
+    query = ["HEADER", "Message-ID", msgid] if msgid else ["all"]
+    fields = "mailbox mailbox-guid uid flags hdr.message-id"
+    groups: dict[str, list[dict[str, str]]] = {}
+    for row in doveadm(out, d, "fetch", fields, "mailbox", name, *query):
+        mid = row["hdr.message-id"].strip().lower()
+        if row["mailbox"] != name or not mid or (msgid and mid != msgid.lower()):
+            continue
+        groups.setdefault(mid, []).append(row)
+    mixed = [rows for rows in groups.values()
+             if len(rows) > 1 and len({"\\Seen" in row["flags"].split() for row in rows}) == 2]
+    if not mixed:
+        return {}
+
+    candidates = [row for rows in mixed for row in rows]
+    storage: dict[str, str] = {}
+    uids = [row["uid"] for row in candidates]
+    guid = candidates[0]["mailbox-guid"]
+    for start in range(0, len(uids), REDATE_CHUNK):
+        for row in doveadm(out, d, "fetch", "uid storageid", "mailbox-guid", guid,
+                           "uid", ",".join(uids[start:start + REDATE_CHUNK])):
+            storage[row["uid"]] = row["storageid"]
+    if targets is not None and not targets.intersection(storage.values()):
+        return {}
+    wanted = set(storage.values())
+    digests: dict[str, bytes] = {}
+    # The file names locate content only. Dovecot's index is the authority for read marks.
+    for sub in ("new", "cur"):
+        try:
+            with os.scandir(folder / sub) as entries:
+                for entry in entries:
+                    sid = storage_id(Path(entry.name))
+                    if sid in wanted and entry.is_file(follow_symlinks=False):
+                        try:
+                            digests[sid] = duplicate_content(Path(entry.path).read_bytes())
+                        except FileNotFoundError:
+                            continue
+                        wanted.remove(sid)
+                    if not wanted:
+                        break
+        except FileNotFoundError:
+            continue
+        if not wanted:
+            break
+
+    matches: dict[str, list[str]] = {}
+    for rows in mixed:
+        seen: set[bytes] = set()
+        unseen: list[tuple[dict[str, str], bytes]] = []
+        for row in rows:
+            sid = storage.get(row["uid"], "")
+            digest = digests.get(sid)
+            if digest is None:
+                continue
+            if "\\Seen" in row["flags"].split():
+                seen.add(digest)
+            elif targets is None or sid in targets:
+                unseen.append((row, digest))
+        for row, digest in unseen:
+            if digest in seen:
+                matches.setdefault(row["mailbox-guid"], []).append(row["uid"])
+    return matches
+
+
+def mark_duplicate_uids(out: Out, d: Dove, matches: dict[str, list[str]]) -> int:
+    """Add only the Seen flag to the matched Dovecot UIDs and return the count."""
+    for guid, uids in matches.items():
+        for start in range(0, len(uids), REDATE_CHUNK):
+            doveadm(out, d, "flags", "add", "\\Seen", "mailbox-guid", guid,
+                    "uid", ",".join(uids[start:start + REDATE_CHUNK]))
+    return sum(map(len, matches.values()))
+
+
+def cmd_seen_duplicates(c: Callable[[], Config], out: Out, args: list[str]) -> int:
+    """Inventory or mark only unread copies of a known read message in the same live folder."""
+    if args in (["-h"], ["--help"]):
+        block = MAILBOX_HELP.split("\n  mailbox seen-duplicates ", 1)[1].split("\n  mailbox ", 1)[0]
+        print(f"usage: {SCRIPT_NAME} mailbox seen-duplicates [go]\n\n  mailbox seen-duplicates {block}")
+        return 0
+    if args not in ([], ["go"]):
+        raise Err("364", f"usage: {SCRIPT_NAME} mailbox seen-duplicates [go]", 2)
+    conf = c()
+    verb = "seen-duplicates"
+    mailbox_owner(conf, verb)
+    d = dove_of(conf, "", ["mailbox", verb, *args])
+    folders = dict(folders_of(d.root))
+    total = 0
+    for row in doveadm(out, d, "mailbox", "status", "messages unseen", "*"):
+        name = row["mailbox"]
+        if name not in folders or not 0 < int(row["unseen"]) < int(row["messages"]):
+            continue
+        matches = unread_duplicates(out, d, name, folders[name])
+        count = mark_duplicate_uids(out, d, matches) if args else sum(map(len, matches.values()))
+        if count:
+            out.say(f"{name}: {count} unread duplicate(s)" + (" marked read" if args else ""))
+            total += count
+    if args:
+        deliver_log(conf, "daily", "-", f"duplicate: marked {total} read across live folders")
+        out.say(f"duplicate: marked {total} read across live folders")
+    else:
+        out.say(f"{total} unread duplicate(s) across live folders -- go marks them read")
+    return 0
 
 
 REDATE_SYNOPSIS: Final = f"{SCRIPT_NAME} mailbox redate [--since <D>] [go]"
@@ -13969,6 +14131,24 @@ def install_stamp_job_item(c: Config, ins: Install, err_log: str, launcher_ok: b
              f"write {p}; launchctl bootstrap system {p}")
 
 
+SEEN_DUPLICATES_HOUR: Final = 19
+
+
+def install_seen_duplicates_job_item(c: Config, ins: Install) -> None:
+    """Install the mailbox owner's daily duplicate check with the same deployed command as getmail."""
+    user = c.get("mailhost", "LOCAL_USER")
+    label = f"{c.get('warn', 'LAUNCHD_PREFIX')}_seen-duplicates"
+    p = Path(c.get("warn", "LAUNCHD_DAEMON_DIR")) / f"{label}.plist"
+    err_log = jobs_err_files(c, (user,)).get(user)
+    exe = my_mail_argv(c)
+    txt = plist_job("install-mailhost", label, f"at-hour:{SEEN_DUPLICATES_HOUR}",
+                    [*exe, *job_args(c, "mailbox", "seen-duplicates", "go")], c.get("warn", "JOB_PATH"),
+                    user, True, logs=("", str(err_log) if err_log else ""))
+    ins.item(f"job: mailbox seen-duplicates go daily at {SEEN_DUPLICATES_HOUR:02d}:00 as {user} ({p})",
+             lambda: same_plist(txt, p), lambda: put_job(c, txt, p, "system"),
+             f"write {p}; launchctl bootstrap system {p}")
+
+
 @dataclass(frozen=True)
 class GetmailRc:
     """One fetched account's rc file: where it is ([watch] GETMAIL_RCS, its *
@@ -15372,6 +15552,7 @@ def install_mailhost(c: Config, ins: Install) -> bool:
                  lambda: same_plist(txt, p), lambda: put_job(c, txt, p, "system"),
                  f"write {p}; launchctl bootstrap system {p}")
         install_stamp_job_item(c, ins, errs[user], install_archive_job_item(c, ins, errs[user]))
+        install_seen_duplicates_job_item(c, ins)
         install_getmail_job_item(c, ins, rcs)
     if ins.summary("install-mailhost"):
         ins.say(f"    > next, prove the local path: {SCRIPT_NAME} --test-mail")  # a pointer: nothing ran
@@ -16886,6 +17067,7 @@ _my-mail() {
               'diff[two mails or two folders, paired by ID]' \
               'put[MAILBOX HOST: one mail from stdin into a folder, unread]' \
               'seen[mark mails read]' 'rm[move mails to Trash]' \
+              'seen-duplicates[list unread copies with a read twin; go marks them read]' \
               'redate[date mails stored late by when the provider received them; go dates]' \
               'stamp[mails without My-Mail-ID; go stamps them]' \
               'locate[find old mail stores; what the archive and MAILDIR lack]'
@@ -16905,6 +17087,7 @@ _my-mail() {
                 '1:mail or folder A:_files' '2:mail or folder B:_files' ;;
               put) _arguments '1:folder (its full name, / between levels):' ;;
               seen|rm) _arguments '1:folder:' '*:mail ID:' ;;
+              seen-duplicates) _alternative 'apply:apply:(go)' ;;
               redate) _alternative 'since:option:(--since)' 'apply:apply:(go)' ;;
               stamp) if [[ $words[CURRENT-1] == --since ]]; then
                   _alternative 'since:since:(last)'
@@ -20299,7 +20482,12 @@ def t_install_mailhost(w: World, check: Checks) -> None:
     check("install-mailhost go: the master not running -- no reload (it would fail), no postqueue",
           "postfix reload" not in log and "postqueue" not in log)
     if sys.platform == "darwin":
-        check("install-mailhost go: the --test-mail job written and bootstrapped",
+        daily = plistlib.loads((t / "ld" / "org.example.my-mail_seen-duplicates.plist").read_bytes())
+    check("install-mailhost go: daily duplicate job runs at 19:00 as the mailbox owner, through the deployed command",
+          daily["StartCalendarInterval"] == {"Hour": 19, "Minute": 0} and daily["UserName"] == pwd.getpwuid(os.getuid()).pw_name
+          and daily["ProgramArguments"] == [*my_mail_argv(conf()), *job_args(conf(), "mailbox", "seen-duplicates", "go")]
+          and daily["InitGroups"] is True)
+    check("install-mailhost go: the --test-mail job written and bootstrapped",
               "<string>--test-mail</string>" in w.read("ld/org.example.my-mail_test-mail.plist")
               and "launchctl bootstrap system" in log)
     lines2: list[str] = []
@@ -29592,9 +29780,11 @@ def t_deliver_received(w: World, check: Checks) -> None:
           f"{[int(p.stat().st_mtime) for p in f]} = {LATE_RECEIVED}?]",
           r.returncode == 0 and not r.stderr and len(f) == 1 and int(f[0].stat().st_mtime) == LATE_RECEIVED)
     dove = f"-c {w.t}/dovecot/{DC_USER} -f json"
-    check(f"deliver: its cached received date dropped in its folder, by its UID [{calls.strip()}]",
+    check(f"deliver: cached received date dropped by UID, read-mark lookup uses Message-ID [{calls.strip()}]",
           len(f) == 1 and calls == f"{dove} fetch uid storageid mailbox Mine.commercial all\n"
-                                   f"{dove} mailbox cache remove mailbox Mine.commercial uid 1\n")
+                                   f"{dove} mailbox cache remove mailbox Mine.commercial uid 1\n"
+                                   f"{dove} fetch mailbox mailbox-guid uid flags hdr.message-id mailbox Mine.commercial "
+                                   "HEADER Message-ID <late@shop.example>\n")
     live = ("Received: from mx.other.test (mx.other.test [192.0.2.9]) by imap.corp.test (Postfix)\n"
             " with ESMTPS id 9XYZ; Thu, 10 Dec 2026 22:12:04 +0100\n"
             "From: a@other.test\nMessage-ID: <live@other.test>\nSubject: live\n\nbody\n")
@@ -29612,6 +29802,62 @@ def t_deliver_received(w: World, check: Checks) -> None:
           f"would fetch it again), the line in deliver.log [{log.strip()}]",
           r.returncode == 0 and not r.stderr and len(w.files("md/.Mine.commercial/new")) == 3
           and "received time not kept: ERROR 088: doveadm refused [rc 67]" in log)
+
+
+def t_refetched_unread(w: World, check: Checks) -> None:
+    """A July commercial mail came back in December with getmail's new transport headers."""
+    real = shutil.which("doveadm") or "/opt/homebrew/bin/doveadm"
+    if not os.access(real, os.X_OK):
+        check("refetched unread: SKIPPED -- needs real doveadm", True)
+        return
+    t = w.t
+    md = t / "md"
+    folder = md / ".Lists.offers"
+    conf = t / "dove.conf"
+    conf.write_text(f"mail_location = maildir:{md}\nbase_dir = {t}/run\nssl = no\nlog_path = {t}/dove.log\n")
+    w.add_conf(f"[find]\nDOVEADM = {real} -c {conf}\n[account:mbox]\nPOP3_HOST = pop3.mbox.test\n"
+               f"[warn]\nLOCAL_MAILBOX_HOSTS = {hostname_short()}")
+    (t / "arch").mkdir()
+    w.script("mda", f'cat > "{folder}/new/$(date +%s).M1P$$.hub"\n')
+    original = b"Delivered-To: unknown\n" + LATE_MAIL.format("offer").encode().replace(b"14 Dec", b"11 Dec")
+    retry = b"Delivered-To: <>\n" + LATE_MAIL.format("offer").encode()
+    original = original.replace(b"\n\nbody", b"\n\n" + b"offer\n" * 14000 + b"body")
+    retry = retry.replace(b"\n\nbody", b"\n\n" + b"offer\n" * 14000 + b"body")
+    md_put(folder, "1700000000.M1P1.hub", original, "S")
+    md_put(folder, "1700000001.M1P1.hub", retry.replace(b"body\n", b"new offer\n"), "")
+    md_put(md / ".Other", "1700000000.M1P1.hub", original, "")
+    d = Dove([real, "-c", str(conf)], md, "test")
+
+    def counts(name: str) -> tuple[int, int]:
+        row, = doveadm(Out(), d, "mailbox", "status", "messages unseen", name)
+        return int(row["messages"]), int(row["unseen"])
+
+    trace_only = LATE_MAIL.format("only-fetch-trace").encode()
+    start = trace_only.index(b"Received:", 1)
+    end = trace_only.index(b"From:", start)
+    trace_only = trace_only[:start] + trace_only[end:]
+    md_put(folder, "1700000003.M1P1.hub", trace_only, "S")
+    r = w.run("deliver", "--account", "mbox", stdin=trace_only.replace(b"14 Dec", b"20 Dec"))
+    check(f"refetched with only getmail's Received line: same content still inherits Seen [{counts('Lists.offers')}]",
+          r.returncode == 0 and not r.stderr and counts("Lists.offers") == (4, 1))
+    doveadm(Out(), d, "expunge", "mailbox", "Lists.offers", "HEADER", "Message-ID", "<only-fetch-trace@shop.example>")
+    before = counts("Lists.offers")
+    r = w.run("deliver", "--account", "mbox", stdin=retry)
+    after = counts("Lists.offers")
+    check(f"refetched: two existing mails, one unread; three after delivery, still one unread [{before} -> {after}]",
+          r.returncode == 0 and not r.stderr and before == (2, 1) and after == (3, 1)
+          and "duplicate: marked 1 read in Lists.offers" in w.read("dl/deliver.log"))
+    md_put(folder, "1700000002.M1P1.hub", retry, None)
+    look = w.run("mailbox", "seen-duplicates")
+    check(f"inventory: reports one matching unread copy and leaves it unread [{look.returncode} {look.stdout!r}]",
+          look.returncode == 0 and b"Lists.offers: 1 unread duplicate" in look.stdout
+          and counts("Lists.offers") == (4, 2))
+    run = w.run("mailbox", "seen-duplicates", "go")
+    again = w.run("mailbox", "seen-duplicates", "go")
+    now = counts("Lists.offers")
+    check(f"daily repair: only one exact match marked seen, second run zero [{now}, {run.stdout!r}, {again.stdout!r}]",
+          run.returncode == again.returncode == 0 and now == (4, 1) and counts("Other") == (1, 1)
+          and b"marked 1 read" in run.stdout and b"marked 0 read" in again.stdout)
 
 
 def t_duplicates_redated(w: World, check: Checks) -> None:
@@ -31099,7 +31345,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "install_sieve_snitch", "fetch_mda",
                 "send_args", "send_route", "send_account", "send_smtp", "send_tls", "send_queue", "send_ceiling",
                 "send_leak", "send_test_mail", "send_snitch",
-                *tr.TESTS, "dovecot_stale_new", "dovecot_log", "deliver_received", "duplicates_redated",
+                *tr.TESTS, "dovecot_stale_new", "dovecot_log", "deliver_received", "refetched_unread", "duplicates_redated",
                 "mailbox_redate", "mailbox_stamp", "mailbox_stamp_scope", "stamp_progress", "stamp_copy_lookup",
                 "stamp_backfill", "mailbox_stamp_last", "mailbox_guid_kept", "stamp_stuck", "mailbox_locate",
                 "mailbox_locate_resume",
@@ -31286,6 +31532,9 @@ MAILBOX_HELP: Final = """\
   mailbox seen <FOLDER> <ID>...
                       MAILBOX HOST, as LOCAL_USER: mark mails read through
                       dovecot; ID is the ID find prints or a Message-ID
+  mailbox seen-duplicates [go]
+                      list unread copies with a read twin in the same live folder;
+                      go marks those copies read through Dovecot
   mailbox rm <FOLDER> <ID>...
                       MAILBOX HOST, as LOCAL_USER: move mails to Trash through
                       dovecot; already seen or absent is done; exit 2 on trouble
@@ -31467,7 +31716,8 @@ Everyday:
                       MDA (its stderr, even with rc 0, into DELIVER_LOG) -- a warning (X-My-Warn-Host:) is filed into
                       WARN_FOLDER and handed to WARN_IN (taken: read, TAKEN in
                       TRIAGE_LOG; a pair's recovery never), else triaged; every failure exits 75
-                      (kept queued / on the server), its reason a 'deferred:' line in DELIVER_LOG
+                      (kept queued / on the server), its reason a 'deferred:' line in DELIVER_LOG.
+                      A refetched copy inherits a read twin's mark in the same folder (logged).
   triage              MAILBOX HOST, the job: held warnings released at their
                       deadline, missing heartbeats alerted after
                       HEARTBEAT_DEADLINE
