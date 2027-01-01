@@ -4435,8 +4435,9 @@ def watch_step(st: WatchState, verdicts: list[tuple[Piece, bool]], now: int) -> 
 
 @dataclass(frozen=True)
 class Attention:
-    """What attention_put did with a mail: its copy in PASS_FOLDER (None: the
-    day's PASS_BUDGET is used up, nothing written) and its TRIAGE_LOG line."""
+    """What attention_put did with a mail: its copy in PASS_FOLDER (None: over
+    PASS_BUDGET or the budget log could not be read or updated, nothing
+    written) and its TRIAGE_LOG line."""
     copy: Path | None
     line: str
 
@@ -4445,14 +4446,14 @@ def attention_put(c: Config, data: bytes, host: str, subject: str, why: str) -> 
     """The ONE way into [triage] PASS_FOLDER of LOCAL_USER's maildir, for every
     mail that needs you: at most PASS_BUDGET a calendar day, counted from
     TRIAGE_LOG's PASS lines under that file's lock, so deliver, the triage job
-    and root's watch share the one budget. Within it the mail is written and
-    logged `PASS <why>`; over it nothing is written, it is logged `KEPT <why>`
-    and the caller leaves the warning unread in WARN_FOLDER. A budget that
-    cannot be read lets the mail through (doubt means it needs you), said in
-    DELIVER_LOG."""
+    and root's watch share the one budget. Within it the mail is logged
+    `PASS <why>` and written; over it, or when the budget log cannot be read
+    or updated, nothing is written to PASS_FOLDER and the caller leaves the
+    warning unread in WARN_FOLDER (the log failure is reported in DELIVER_LOG)."""
     d = folder_dir(maildir_of(c), c.get("triage", "PASS_FOLDER"))
     if d == maildir_of(c):
         raise Err("290", f"[triage] PASS_FOLDER = {c.get('triage', 'PASS_FOLDER')}: INBOX takes no warning -- name a folder (Mine)", 2)
+    wf = c.get("triage", "WARN_FOLDER")
     line = log_line(host, subject, f"PASS {why}")
     entry = log_entry(line)
     log: BinaryIO | None = None
@@ -4464,20 +4465,24 @@ def attention_put(c: Config, data: bytes, host: str, subject: str, why: str) -> 
                     if x is not None and x.day == entry[:10] and not x.kept)
         except (OSError, ValueError) as e:
             deliver_log(c, "-", mail_id(data), f"PASS_BUDGET not checked: {type(e).__name__}: {e} -- '{subject}' "
-                                               f"goes into {c.get('triage', 'PASS_FOLDER')}")
-            budget, n = 1, 0
-        copy = None
+                                               f"kept unread in {wf}")
+            return Attention(None, log_line(host, subject, f"KEPT {why} (PASS_BUDGET not checked: {type(e).__name__})"))
         if n < budget:
-            copy = attention_write(c, d, with_header(data, f"X-My-Mail-Triage: PASS {why}"))
-        else:
-            line = log_line(host, subject, f"KEPT {why} (over PASS_BUDGET {n}/{budget})")
-            entry = log_entry(line)
-        if log is not None:
             try:
                 log.write(entry.encode())
+                log.flush()
             except OSError as e:
-                deliver_log(c, "-", mail_id(data), f"triage log not written: {e}: {line}")
-        return Attention(copy, line)
+                deliver_log(c, "-", mail_id(data), f"triage log not written: {type(e).__name__}: {e} -- '{subject}' "
+                                                   f"kept unread in {wf}")
+                return Attention(None, log_line(host, subject, f"KEPT {why} (triage log not written: {type(e).__name__})"))
+            return Attention(attention_write(c, d, with_header(data, f"X-My-Mail-Triage: PASS {why}")), line)
+        line = log_line(host, subject, f"KEPT {why} (over PASS_BUDGET {n}/{budget})")
+        try:
+            log.write(log_entry(line).encode())
+            log.flush()
+        except OSError as e:
+            deliver_log(c, "-", mail_id(data), f"triage log not written: {type(e).__name__}: {e}: {line}")
+        return Attention(None, line)
     finally:
         if log is not None:
             log.close()  # releases the lock
@@ -19169,14 +19174,48 @@ def t_triage_budget_cap(w: World, check: Checks) -> None:
     check(f"triage cap: a hold whose mail is gone from .warn is no mail into Mine -- ACK, no PASS line "
           f"[rc {r.returncode}, {state()}]", r.returncode == 0 and state() == "5/8/5/8"
           and "ACK  R004 gone from .warn" in w.read("tl/triage.log"))
-    lf.chmod(0o400)
-    try:
-        r = w.run("deliver", "--account", "mbox", stdin=warning("hub", "RAID degraded"))
-    finally:
-        lf.chmod(0o600)
-    check(f"triage cap: TRIAGE_LOG not writable, the count unknown -- into Mine, said in deliver.log, nothing on stderr "
-          f"[rc {r.returncode}, {state()}]", r.returncode == 0 and not r.stderr and state() == "6/8/5/8"
-          and "PASS_BUDGET not checked: PermissionError" in w.read("dl/deliver.log"))
+    if os.geteuid() != 0:
+        for mode, subj, want in ((0o400, "RAID degraded", "5/9/5/8"),
+                                 (0o000, "RAID offline", "5/10/5/8"),
+                                 (0o200, "RAID rebuilt", "5/11/5/8")):
+            dl_before = len(w.read("dl/deliver.log"))
+            lf.chmod(mode)
+            try:
+                r = w.run("deliver", "--account", "mbox", stdin=warning("hub", subj))
+            finally:
+                lf.chmod(0o600)
+            dl_new = w.read("dl/deliver.log")[dl_before:]
+            check(f"triage cap: TRIAGE_LOG mode {mode:04o} unavailable -- kept unread in .warn, Mine stays 5, log "
+                  f"failure in deliver.log, nothing on stderr [rc {r.returncode}, {state()}]",
+                  r.returncode == 0 and not r.stderr and state() == want and f"[hub] {subj}" in subjects("md/.warn/new")
+                  and "PASS_BUDGET not checked: PermissionError" in dl_new and "kept unread in .warn" in dl_new)
+        dl_before = len(w.read("dl/deliver.log"))
+        lf.chmod(0o400)
+        try:
+            send_alerts(c, Out(quiet=True), [Alert("relay", "FAIL", "my-mail: relay FAIL -- log unwritable", "b")])
+        finally:
+            lf.chmod(0o600)
+        dl_new = w.read("dl/deliver.log")[dl_before:]
+        check(f"triage cap: watch FAIL copy with TRIAGE_LOG unwritable -- kept unread in .warn, Mine stays 5 [{state()}]",
+              state() == "5/12/5/8" and any("log unwritable" in s for s in subjects("md/.warn/new"))
+              and "PASS_BUDGET not checked: PermissionError" in dl_new)
+        ro = t / "tl-ro"
+        ro.mkdir()
+        ro.chmod(0o500)
+        saved_conf = w.conf.read_text()
+        w.add_conf(f"[triage]\nTRIAGE_LOG = {ro}/triage.log")
+        dl_before = len(w.read("dl/deliver.log"))
+        try:
+            r = w.run("deliver", "--account", "mbox", stdin=warning("hub", "controller reset"))
+        finally:
+            w.conf.write_text(saved_conf)
+            ro.chmod(0o700)
+        dl_new = w.read("dl/deliver.log")[dl_before:]
+        check(f"triage cap: TRIAGE_LOG dir unwritable (cannot create/update) -- kept unread in .warn, Mine stays 5 "
+              f"[rc {r.returncode}, {state()}]",
+              r.returncode == 0 and not r.stderr and state() == "5/13/5/8"
+              and "[hub] controller reset" in subjects("md/.warn/new")
+              and "PASS_BUDGET not checked: PermissionError" in dl_new and "kept unread in .warn" in dl_new)
 
 
 def t_triage_pairs(w: World, check: Checks) -> None:

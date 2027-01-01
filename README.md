@@ -335,11 +335,12 @@ judge it -- the first that answers decides:
 | `ACK`  | a rule proves it harmless, or you have it already | read in `.warn` |
 | `HOLD` | it waits for its recovery until a deadline | unread in `.warn`; at the deadline -> `PASS` |
 | `PASS` | it needs you | read in `.warn`, a copy in `Mine`: `X-My-Mail-Triage: PASS <code> <reason>` |
-| `KEPT` | it needs you, and today's `PASS_BUDGET` is used up | unread in `.warn`; its problem not open, so the same again is judged anew |
+| `KEPT` | it needs you, and today's `PASS_BUDGET` is used up (or `TRIAGE_LOG` cannot be read or updated) | unread in `.warn`; its problem not open, so the same again is judged anew |
 
 Unread in `.warn` means held or kept. The budget is counted from
-`TRIAGE_LOG`'s `PASS` lines of the day; a log that cannot be read or written
-lets the mail into `Mine`, said in `DELIVER_LOG`. No rule, a rule that fails, an unreadable
+`TRIAGE_LOG`'s `PASS` lines of the day; a log that cannot be read or updated
+keeps the mail unread in `.warn` so `Mine` stays within the budget, said in
+`DELIVER_LOG`. No rule, a rule that fails, an unreadable
 state, an unproven sender: `PASS`.
 A warning's origin is proven by the receiving server's own (topmost)
 `Authentication-Results:` -- its id `AUTHSERV_ID`, `dkim=pass` for
