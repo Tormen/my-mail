@@ -1619,7 +1619,7 @@ class Queue:
                 sf.with_name(sf.name + ".subjects").unlink(missing_ok=True)
                 self.sent += 1
             else:
-                Out.warn("not reachable -- the flood-guard summary stays pending")
+                self.out.det("the flood-guard summary stays pending")
                 break
 
 
@@ -17698,6 +17698,13 @@ def t_flood(w: World, check: Checks) -> None:
     check("flood: another pattern still goes out", "Subject: other thing" in w.read("sink"))
     for p in states:
         p.write_text(f"{int(time.time()) - 18000} {p.read_text().split(' ', 1)[1]}")
+    (w.t / "down").touch()
+    r_down = w.run("-Q", "flush")
+    err_lines = r_down.stderr.decode().splitlines()
+    trouble = [ln for ln in err_lines if JOB_TROUBLE.match(ln) and not JOB_TROUBLE_IGNORE.match(ln)]
+    check(f"flood: summary when relay is unreachable -- no unignored jobs.err WARNING, summary stays pending [{trouble}]",
+          not trouble and any(p.read_text().split()[1] == "2" for p in states))
+    (w.t / "down").unlink()
     w.run("-Q", "flush")
     sink = w.read("sink")
     check("flood: flush sends the summary", re.search(r"(?m)^\+2 more since [0-9:]+ \[2\]", sink) is not None)
