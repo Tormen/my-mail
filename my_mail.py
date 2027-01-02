@@ -1218,6 +1218,38 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+MIME_HEADERS: Final[tuple[str, ...]] = ("MIME-Version", "Content-Type", "Content-Transfer-Encoding")
+UTF8_MIME_DEFAULTS: Final[tuple[tuple[str, str], ...]] = (
+    ("MIME-Version", "1.0"),
+    ("Content-Type", "text/plain; charset=utf-8"),
+    ("Content-Transfer-Encoding", "8bit"),
+)
+
+
+def clean_header_value(value: str) -> str:
+    """One-line header value with RFC folding collapsed and control characters stripped."""
+    return re.sub(r"[\x00-\x1f\x7f]", "", re.sub(r"\r?\n[ \t]+", " ", value)).strip()[:500]
+
+
+def mime_headers(body: bytes, msg: Message | None = None) -> list[str]:
+    """MIME headers for a queued or relayed mail: keep any MIME headers MSG brought
+    (MIME-Version, Content-Type, Content-Transfer-Encoding, sanitized to one line);
+    when MSG has no Content-Type and BODY holds a non-ASCII byte, add the UTF-8
+    defaults for any of the three not already present."""
+    kept: dict[str, str] = {}
+    if msg is not None:
+        for h in MIME_HEADERS:
+            v = msg.get(h)
+            if v is not None:
+                cleaned = clean_header_value(str(v))
+                if cleaned:
+                    kept[h] = cleaned
+    if "Content-Type" not in kept and not body.isascii():
+        for h, dflt in UTF8_MIME_DEFAULTS:
+            kept.setdefault(h, dflt)
+    return [f"{h}: {kept[h]}" for h in MIME_HEADERS if h in kept]
+
+
 class Queue:
     """One user's queue: <QUEUE_DIR>/queue/*.msg, flood state in /flood."""
 
@@ -1241,7 +1273,7 @@ class Queue:
             raise Err("007", f"queue '{self.q}' is not writable -- a warning that cannot be queued is lost")
 
     def enqueue(self, subject: str, body: bytes, exempt: bool, to: str = "", frm: str = "", via: str = "",
-                prio: bool = False) -> Path:
+                prio: bool = False, headers: Message | None = None) -> Path:
         """VIA 'relay': this mail never takes the local path, on every retry too."""
         self.ensure()
         self.seq += 1
@@ -1254,6 +1286,7 @@ class Queue:
         if frm:
             head.append(f"From: {frm}")
         head.append(f"Subject: {subject}")
+        head.extend(mime_headers(body, headers))
         p = self.q / f"{t}.{os.getpid()}.{self.seq}.msg"
         try:
             write_atomic(p, ("\n".join(head) + "\n\n").encode() + body)
@@ -1286,7 +1319,7 @@ class Queue:
             return []
         def order(x: Path) -> list[int]:
             return [int(n) if n.isdigit() else 0 for n in x.name.split(".")[:3]]
-        return [Queued(p, email.message_from_bytes(p.read_bytes())) for p in sorted(self.q.glob("*.msg"), key=order)]
+        return [Queued(p, parse_head(p.read_bytes())) for p in sorted(self.q.glob("*.msg"), key=order)]
 
     def bump(self, m: Queued) -> None:
         """One more run that could not send it: its retries line rewritten in
@@ -1426,13 +1459,15 @@ class Queue:
             if m is hb_new and hb_old:
                 note = f"+{len(hb_old)} older heartbeats since {hb_since} [{len(hb_old)}], not sent"
             late = m.late(n)
+            pre = "".join(f"{x}\n" for x in (late, note) if x)
+            body = m.path.read_bytes().partition(b"\n\n")[2]
+            full_body = (pre + "\n").encode() + body if pre else body
             head = [f"{h}: {m.msg.get(h)}" for h in ("To", "From", "X-My-Warn-Via", "X-My-Warn-Prio") if m.msg.get(h)]
             if not m.counted:
                 head.append("X-My-Warn-Exempt: 1")
             head.append(f"Subject: {subj}")
-            pre = "".join(f"{x}\n" for x in (late, note) if x)
-            body = m.path.read_bytes().partition(b"\n\n")[2]
-            data = ("\n".join(head) + "\n\n" + (pre + "\n" if pre else "")).encode() + body
+            head.extend(mime_headers(full_body, m.msg))
+            data = ("\n".join(head) + "\n\n").encode() + full_body
             rc = send(data)
             if rc == 0:
                 m.path.unlink()
@@ -1457,7 +1492,7 @@ class Queue:
             self._summaries(send)
 
     def send_now(self, subject: str, body: bytes, send: Send, to: str = "", frm: str = "",
-                 prio: bool = False) -> str | None:
+                 prio: bool = False, headers: Message | None = None) -> str | None:
         """Send one warning through SEND right now without touching the queue:
         None when sent, else why it was not sent. Still honours the flood
         guard (except --prio, which triage guards per sender); when SEND
@@ -1480,10 +1515,12 @@ class Queue:
                 return "held back by the flood guard (not queued)"
             if st.count > 0:
                 note = f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}"
+        pre = f"{note}\n\n" if note else ""
+        full_body = pre.encode() + body if pre else body
         head = [f"{h}: {v}" for h, v in (("To", to), ("From", frm)) if v] + (["X-My-Warn-Prio: 1"] if prio else [])
         head.append(f"Subject: {subject}")
-        pre = f"{note}\n\n" if note else ""
-        data = ("\n".join(head) + "\n\n" + pre).encode() + body
+        head.extend(mime_headers(full_body, headers))
+        data = ("\n".join(head) + "\n\n").encode() + full_body
         if send(data) == 0:
             if sf is not None:
                 self.f.mkdir(parents=True, exist_ok=True)
@@ -1574,8 +1611,9 @@ class Queue:
             n = int(time.time())
             if st.count <= 0 or n - st.last < st.interval:
                 continue
-            data = (f"Subject: {st.subject} (+{st.count} more)\n\n"
-                    f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}\n").encode()
+            body = f"+{st.count} more since {st.first} [{st.count}]: {self.subjects_of(sf)}\n".encode()
+            head = [f"Subject: {st.subject} (+{st.count} more)", *mime_headers(body)]
+            data = ("\n".join(head) + "\n\n").encode() + body
             if send(data) == 0:
                 self.fwrite(sf, FloodState(n, 0, "-", st.interval, st.subject))
                 sf.with_name(sf.name + ".subjects").unlink(missing_ok=True)
@@ -1617,8 +1655,9 @@ class Formatted:
 def relay_format(c: Config, host: str, raw: bytes) -> Formatted:
     """A warning as the relay sends it: Subject, To, From from the client (To
     and From only inside ALLOWED_ADDRESSES, a refused one named), '[host]'
-    in front; no other header of the client's is kept."""
-    msg = email.message_from_bytes(raw)
+    in front, and MIME headers (the client's own, or UTF-8 when the body holds
+    non-ASCII bytes); no other header of the client's is kept."""
+    msg = parse_head(raw)
     subj = re.sub(r"[\x00-\x1f\x7f]", "", str(msg.get("Subject", "")))[:200] or "(no subject)"
     to, frm, refused = c.get("relay", "MAIL_TO"), c.get("relay", "MAIL_FROM"), ""
     a = address_of(str(msg.get("To", "")))
@@ -1636,9 +1675,12 @@ def relay_format(c: Config, host: str, raw: bytes) -> Formatted:
     sent_subj = f"[{host}] {refused}{subj}"
     body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
     prio = str(msg.get("X-My-Warn-Prio", "")).strip() == "1"
-    prio_hdrs = "X-My-Warn-Prio: 1\nImportance: high\nX-Priority: 1\n" if prio else ""
-    head = f"From: {frm}\nTo: {to}\nSubject: {sent_subj}\nX-My-Warn-Host: {host}\n{prio_hdrs}\n"
-    return Formatted(head.encode() + body, frm, to, sent_subj, str(msg.get("X-My-Warn-Exempt", "")) != "1")
+    head = [f"From: {frm}", f"To: {to}", f"Subject: {sent_subj}", f"X-My-Warn-Host: {host}"]
+    if prio:
+        head.extend(("X-My-Warn-Prio: 1", "Importance: high", "X-Priority: 1"))
+    head.extend(mime_headers(body, msg))
+    return Formatted(("\n".join(head) + "\n\n").encode() + body, frm, to, sent_subj,
+                     str(msg.get("X-My-Warn-Exempt", "")) != "1")
 
 
 def is_mailbox_host(c: Config) -> bool:
@@ -1762,25 +1804,27 @@ def cmd_warn(c: Config, out: Out, args: list[str]) -> int:
     args = [a for a in args if a not in ("--must-send", "--no-queue", "--prio")]
     q = Queue(c, out)
     raw = read_stdin()
+    headers: Message | None = None
     if args[:1] == ["-t"]:
-        msg = email.message_from_bytes(raw)
+        msg = parse_head(raw)
         subj = str(msg.get("Subject", ""))
         if not subj:
             raise Err("010", "warn -t: no Subject: header in the mail on stdin")
         body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
         to, frm = str(msg.get("To", "") or ""), str(msg.get("From", "") or "")
+        headers = msg
     else:
         if not args:
             raise Err("011", f"warn needs a subject: {SCRIPT_NAME} warn <SUBJECT> < body")
         subj, body, to, frm = " ".join(args), raw, "", ""
     if no_queue:
         send, way = sender(c, out, queued=False)
-        why = q.send_now(subj, body, send, to, frm, prio=prio)
+        why = q.send_now(subj, body, send, to, frm, prio=prio, headers=headers)
         if why is None:
             out.msg(f"sent {way}")
             return 0
         raise Err("359", f"warn --no-queue: not sent -- {why}", EX_TEMPFAIL)
-    q.enqueue(subj, body, False, to, frm, prio=prio)
+    q.enqueue(subj, body, False, to, frm, prio=prio, headers=headers)
     return warning_out(c, out, q, must)
 
 
@@ -2406,8 +2450,11 @@ def ceiling_warn(c: Config, sdir: Path, host: str, recent: list[tuple[int, str]]
     body = (f"{host} sent {len(recent)} mails in the last hour, the ceiling is {cap} ([relay] MAX_PER_HOUR).\n"
             f"accept answers 75 to the next ones: {host} keeps them queued and sends them as the hour\n"
             f"frees up. Heartbeats and watch's mails still go through.\n\nCounted:\n{listed}")
-    mail = (f"From: {frm}\nTo: {to}\nSubject: [{host}] over the relay's ceiling: {len(recent)} mails in an hour "
-            f"[MAX_PER_HOUR {cap}]\nX-My-Warn-Host: {host}\n\n{body}").encode()
+    body_bytes = body.encode()
+    head = [f"From: {frm}", f"To: {to}",
+            f"Subject: [{host}] over the relay's ceiling: {len(recent)} mails in an hour [MAX_PER_HOUR {cap}]",
+            f"X-My-Warn-Host: {host}", *mime_headers(body_bytes)]
+    mail = ("\n".join(head) + "\n\n").encode() + body_bytes
     r = subprocess.run([c.get("relay", "SENDMAIL"), "-i", "-f", frm, "--", to], input=mail, check=False)
     if r.returncode == 0:
         write_atomic(st, f"{n}\n".encode())
@@ -4518,9 +4565,11 @@ def attention_alert(c: Config, subject: str, body: str, why: str, logged: str = 
     the day's PASS_BUDGET into WARN_FOLDER, unread. LOGGED: what TRIAGE_LOG
     calls one of triage's own alerts (its host '-'); none: HOST and SUBJECT."""
     h = hostname_short()
-    mail = (f"From: {c.get('relay', 'MAIL_FROM')}\nTo: {c.get('relay', 'MAIL_TO')}\nSubject: [{h}] {subject}\n"
-            f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S %z')}\nX-My-Warn-Host: {h}\n"
-            f"\n{body}\n\n{host_facts(c)}").encode()
+    mail_body = f"{body}\n\n{host_facts(c)}".encode()
+    head = [f"From: {c.get('relay', 'MAIL_FROM')}", f"To: {c.get('relay', 'MAIL_TO')}",
+            f"Subject: [{h}] {subject}", f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S %z')}",
+            f"X-My-Warn-Host: {h}", *mime_headers(mail_body)]
+    mail = ("\n".join(head) + "\n\n").encode() + mail_body
     if attention_put(c, mail, "-" if logged else h, logged or subject, why).copy is None:
         wf = maildir_of(c) / c.get("triage", "WARN_FOLDER")
         new = not wf.is_dir()
@@ -18039,6 +18088,133 @@ def t_queue_via(w: World, check: Checks) -> None:
           and "A relay-only" in left)
     check(f"queue: ...the relay-only one's failure said on the flush's own stderr [{r.stderr!r}]",
           b"not reachable [rc 255] -- kept in the queue" in r.stderr)
+
+
+def t_queue_charset(w: World, check: Checks) -> None:
+    from email.policy import default as mime_policy
+
+    def parse_mail(raw: bytes) -> tuple[Message, str]:
+        m = email.message_from_bytes(raw, policy=mime_policy)
+        body = m.get_content() if hasattr(m, "get_content") else ""
+        return m, str(body)
+
+    def sent_mails() -> list[bytes]:
+        raw = (w.t / "sent").read_bytes() if (w.t / "sent").exists() else b""
+        out: list[bytes] = []
+        for chunk in raw.split(b"--END--\n"):
+            if not chunk.strip():
+                continue
+            _, _, body = chunk.partition(b"\n")  # drop leading ARGS: line
+            out.append(body)
+        return out
+
+    w.add_conf("[warn]\nFLOOD_LIMITS =\n    * 0\n")
+    line = "OS check: macOS 26.5.1 \u2014 family=macos, OK\nPr\u00fcfung: \u00e4\u00f6\u00fc\u00df\n"
+    # 1. Queued non-ASCII mail names UTF-8 in the queue file, on flush, and after relay_format
+    (w.t / "down").touch()
+    w.run("-Q", "warn", "system-update failed", stdin=line.encode("utf-8"))
+    queued = w.queued()
+    qraw = queued[0].read_bytes() if queued else b""
+    qm, qtext = parse_mail(qraw)
+    check(f"queue charset: queued non-ASCII mail names UTF-8 MIME headers [{qm.get('Content-Type')!r}]",
+          len(queued) == 1
+          and b"\nMIME-Version: 1.0\n" in qraw
+          and b"\nContent-Type: text/plain; charset=utf-8\n" in qraw
+          and b"\nContent-Transfer-Encoding: 8bit\n" in qraw
+          and qm.get_content_type() == "text/plain" and qm.get_content_charset() == "utf-8"
+          and "\u2014" in qtext and "\u00e4\u00f6\u00fc\u00df" in qtext and "\ufffd" not in qtext)
+    (w.t / "down").unlink()
+    w.real_relay()
+    r = w.run("-Q", "flush")
+    delivered = sent_mails()
+    dm, dtext = parse_mail(delivered[-1]) if delivered else (Message(), "")
+    check(f"queue charset: flushed through relay keeps UTF-8 charset and em-dash intact [rc {r.returncode}, {dtext!r}]",
+          r.returncode == 0 and len(delivered) == 1
+          and b"\nMIME-Version: 1.0\n" in delivered[-1]
+          and b"\nContent-Type: text/plain; charset=utf-8\n" in delivered[-1]
+          and b"\nContent-Transfer-Encoding: 8bit\n" in delivered[-1]
+          and dm.get_content_charset() == "utf-8"
+          and "OS check: macOS 26.5.1 \u2014 family=macos, OK" in dtext and "\ufffd" not in dtext)
+    # 2. warn --no-queue (Queue.send_now) with non-ASCII body also names UTF-8
+    (w.t / "sent").write_bytes(b"")
+    r2 = w.run("-Q", "warn", "--no-queue", "direct dash", stdin=line.encode("utf-8"))
+    d2 = sent_mails()
+    m2, t2 = parse_mail(d2[-1]) if d2 else (Message(), "")
+    check(f"queue charset: warn --no-queue names UTF-8 and keeps dash [rc {r2.returncode}, {m2.get('Content-Type')!r}]",
+          r2.returncode == 0 and len(d2) == 1
+          and b"\nMIME-Version: 1.0\n" in d2[-1]
+          and b"\nContent-Type: text/plain; charset=utf-8\n" in d2[-1]
+          and b"\nContent-Transfer-Encoding: 8bit\n" in d2[-1]
+          and m2.get_content_charset() == "utf-8"
+          and "OS check: macOS 26.5.1 \u2014 family=macos, OK" in t2 and "\ufffd" not in t2)
+    # 3. Pure ASCII mail without MIME headers gains none
+    (w.t / "sent").write_bytes(b"")
+    w.run("-Q", "warn", "plain ascii", stdin=b"only ascii here\n")
+    d3 = sent_mails()
+    m3 = email.message_from_bytes(d3[-1]) if d3 else Message()
+    check("queue charset: pure ASCII mail without MIME headers stays bare",
+          len(d3) == 1 and m3.get("MIME-Version") is None and m3.get("Content-Type") is None
+          and m3.get("Content-Transfer-Encoding") is None)
+    # 4. A mail bringing its own MIME headers (warn -t, queued and --no-queue) keeps them through flush and relay
+    custom_iso = (b"Subject: custom latin1\nMIME-Version: 1.0\n"
+                  b"Content-Type: text/plain; charset=iso-8859-1\n"
+                  b"Content-Transfer-Encoding: quoted-printable\n\nGr=FC=DFe\n")
+    (w.t / "sent").write_bytes(b"")
+    w.run("-Q", "warn", "-t", stdin=custom_iso)
+    d4 = sent_mails()
+    m4, t4 = parse_mail(d4[-1]) if d4 else (Message(), "")
+    check(f"queue charset: warn -t with own MIME headers keeps them through queue+relay [{m4.get('Content-Type')!r}, {t4!r}]",
+          len(d4) == 1
+          and b"\nMIME-Version: 1.0\n" in d4[-1]
+          and b"\nContent-Type: text/plain; charset=iso-8859-1\n" in d4[-1]
+          and b"\nContent-Transfer-Encoding: quoted-printable\n" in d4[-1]
+          and m4.get_content_charset() == "iso-8859-1"
+          and "Gr\u00fc\u00dfe" in t4)
+    custom_html = b"Subject: custom html\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8\n\n<p>a \xe2\x80\x94 b</p>\n"
+    (w.t / "sent").write_bytes(b"")
+    w.run("-Q", "warn", "--no-queue", "-t", stdin=custom_html)
+    d5 = sent_mails()
+    m5, t5 = parse_mail(d5[-1]) if d5 else (Message(), "")
+    check(f"queue charset: warn --no-queue -t keeps its own Content-Type [{m5.get('Content-Type')!r}]",
+          len(d5) == 1
+          and b"\nMIME-Version: 1.0\n" in d5[-1]
+          and b"\nContent-Type: text/html; charset=utf-8\n" in d5[-1]
+          and m5.get_content_type() == "text/html" and m5.get("Content-Transfer-Encoding") is None
+          and "a \u2014 b" in t5)
+    # 5. Bare UTF-8 client input through relay_format and folded Content-Type
+    c = load_config(str(w.conf))
+    rf_bare = relay_format(c, "laptop", b"Subject: bare utf8\n\n" + line.encode("utf-8"))
+    mb, tb = parse_mail(rf_bare.mail)
+    check(f"queue charset: relay_format adds UTF-8 headers for bare non-ASCII client input [{mb.get('Content-Type')!r}]",
+          b"\nMIME-Version: 1.0\n" in rf_bare.mail
+          and b"\nContent-Type: text/plain; charset=utf-8\n" in rf_bare.mail
+          and b"\nContent-Transfer-Encoding: 8bit\n" in rf_bare.mail
+          and mb.get_content_charset() == "utf-8"
+          and "OS check: macOS 26.5.1 \u2014 family=macos, OK" in tb and "\ufffd" not in tb)
+    rf_inj = relay_format(c, "laptop", b"Subject: inj\nContent-Type: text/plain;\r\n charset=utf-8\n\nbody\n")
+    mi = email.message_from_bytes(rf_inj.mail)
+    check(f"queue charset: folded Content-Type collapses cleanly to one line [{mi.get('Content-Type')!r}]",
+          mi.get("Content-Type") == "text/plain; charset=utf-8" and mi.get("Bcc") is None)
+    # 6. Flood-guard summary with non-ASCII subject and attention_alert with non-ASCII body
+    (w.t / "sent").write_bytes(b"")
+    w.add_conf("[warn]\nFLOOD_LIMITS =\n    * 1h\n")
+    w.run("-Q", "warn", "update \u2014 one", stdin=b"a\n")
+    w.run("-Q", "warn", "update \u2014 two", stdin=b"b\n")
+    for p in [p for p in w.files("q/flood") if not p.name.endswith(".subjects")]:
+        p.write_text(f"{int(time.time()) - 18000} {p.read_text().split(' ', 1)[1]}")
+    (w.t / "sent").write_bytes(b"")
+    w.run("-Q", "flush")
+    d6 = sent_mails()
+    m6, t6 = parse_mail(d6[-1]) if d6 else (Message(), "")
+    check(f"queue charset: flood-guard summary with non-ASCII names UTF-8 [{m6.get('Content-Type')!r}]",
+          len(d6) == 1 and b"\nContent-Type: text/plain; charset=utf-8\n" in d6[-1]
+          and m6.get_content_charset() == "utf-8" and "\u2014" in t6 and "\ufffd" not in t6)
+    attention_alert(load_config(str(w.conf)), "alert dash", line, "test")
+    mine = w.files("md/.Mine/new")
+    ma, ta = parse_mail(mine[0].read_bytes()) if mine else (Message(), "")
+    check(f"queue charset: attention_alert with non-ASCII names UTF-8 [{ma.get('Content-Type')!r}]",
+          len(mine) == 1 and b"\nContent-Type: text/plain; charset=utf-8\n" in mine[0].read_bytes()
+          and ma.get_content_charset() == "utf-8" and "\u2014" in ta and "\ufffd" not in ta)
 
 
 def t_probe(w: World, check: Checks) -> None:
@@ -31720,7 +31896,7 @@ TESTS: Final = ["suite_run_list", "suite_err_wording", "suite_no_patch", "suite_
                 "probe", "test_mail", "local", "local_maildrop", "deliver", "copy_notice", "copy_consumer", "identity", "dns", "dns_return", "dns_later", "install",
                 "install_host", "install_host_heartbeat", "install_host_job_program", "install_host_cpu_budget", "cpu_budget", "jobs_err_cpu_budget", "jobs_err_unreadable", "install_host_slot", "install_host_cannot", "install_host_relay", "install_server_slot", "install_host_no_transport", "install_server_no_transport", "install_server_config", "cron", "install_fix_why", "install_watcher", "install_server", "install_mailhost", "plist",
                 "conf_set", "completion", "status", "no_relay_mailbox", "no_relay_no_way", "status_no_relay", "status_relay_newer", "config", "config_placeholders", "site_conf", "config_offer", "cli", "defaults_neutral", "launcher", "local_copy", "watch_step", "relay_timeout",
-                "queue_lock", "queue_via", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
+                "queue_lock", "queue_via", "queue_charset", "deliver_test_state", "watch_failed", "watch_user", "postfix_queue",
                 "relay_record", "relay_times", "accept_watch", "watchers", "relay_postfix", "relay_own", "relay_copy", "install_host_copy",
                 "fetch_ok", "fetch_failed_account", "fetch_getmail_err", "fetch_errors", "fetch_loop", "fetch_batch", "fetch_procmail", "fetch_cannot", "duplicates_new", "maildir_stray", "jobs_loaded", "jobs_getmail", "jobs_host", "jobs_stalled", "jobs_exit", "jobs_cannot", "dovecot_row", "dovecot_listen", "dovecot_inbox", "dns_row", "install_dovecot_snitch", "install_dovecot_job", "install_dovecot_no_fda", "space_volumes", "space_queue", "logs_learning", "logs_rotated", "logs_gap", "logs_floor", "logs_install", "logs_install_dovecot", "triage", "triage_budget", "triage_budget_cap", "triage_local", "triage_pairs", "triage_folded", "triage_mark_read", "triage_warn_in", "attention",
                 "rules_tested", "mailbox_kinds", "mailbox_id", "mailbox_merge", "mailbox_merge_refused",
